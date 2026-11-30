@@ -975,6 +975,25 @@ impl MemoryRepository {
         Ok(out)
     }
 
+    /// Unified FTS search, decided PER KIND BUCKET (round-7 v0.9-A).
+    ///
+    /// The query runs once per memory kind involved — `kind_filter = Some(k)`
+    /// searches that single bucket, `None` searches all four — and each
+    /// bucket independently runs the AND→OR fallback with the kind wired INTO
+    /// the MATCH column filter. So a kind whose AND matches nothing still
+    /// gets its own OR pass while the other kinds keep their AND results,
+    /// and every bucket gets its own `LIMIT = limit`.
+    ///
+    /// This replaces the v0.7 single-MATCH design where the fallback was ONE
+    /// decision over the whole corpus: if the AND query hit ANY kind, every
+    /// other kind's OR-only content was invisible (a live recall regression
+    /// vs the per-type-table era — round-7 P1-3), and multi-kind subset
+    /// requests ran UNFILTERED MATCHes, compensating with an ×4 over-fetch
+    /// capped at `.min(400)` (so a `limit > 400` was silently clamped) and
+    /// postfiltering AFTER the fallback decision (an AND that only hit
+    /// foreign kinds never fell back at all — round-7 P1-4). Per-bucket
+    /// decisions remove all three defects at once: there is no unfiltered
+    /// MATCH anymore, and the fallback is judged on the bucket's own results.
     pub fn search_unified(
         &self,
         query: &str,
@@ -992,24 +1011,7 @@ impl MemoryRepository {
         } else {
             Some(Self::project_fts_hex(project_id))
         };
-
-        // Business part in parens: `("a" OR "b") AND project:"…"` — without
-        // them the trailing filters would bind only into the last OR arm.
-        // A business query that sanitized to `""` (no content tokens) can
-        // match nothing, filters or not.
-        let compose = |business: &str| -> Option<String> {
-            if business == "\"\"" {
-                return None;
-            }
-            let mut m = format!("({business})");
-            if let Some(hex) = &project_hex {
-                m.push_str(&format!(" AND project:\"{hex}\""));
-            }
-            if let Some(kind) = kind_filter {
-                m.push_str(&format!(" AND kind:\"{}\"", kind.as_str()));
-            }
-            Some(m)
-        };
+        let conn = self.conn()?;
 
         let fetch = |match_expr: &str| -> Result<Vec<UnifiedFtsHit>> {
             let sql = format!(
@@ -1017,7 +1019,6 @@ impl MemoryRepository {
                  FROM memories_fts WHERE memories_fts MATCH ?1 \
                  ORDER BY score LIMIT ?2"
             );
-            let conn = self.conn()?;
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![match_expr, limit as i64], |r| {
                 Ok(UnifiedFtsHit {
@@ -1032,31 +1033,55 @@ impl MemoryRepository {
             Ok(out)
         };
 
-        let (and_expr, or_expr) = (compose(&and_query), compose(&or_query));
-        let mut hits = match &and_expr {
-            Some(expr) => fetch(expr)?,
-            None => Vec::new(),
+        // One bucket = one kind = one independent AND→OR decision. The kind
+        // filter is part of EVERY bucket's MATCH expression (`AND
+        // kind:"…"`) — there is no unfiltered corpus MATCH anymore. The
+        // project filter rides the same way; a business query that
+        // sanitized to `""` (no content tokens) can match nothing, filters
+        // or not.
+        let mut out = UnifiedHits::default();
+        let buckets: Vec<MemoryKind> = match kind_filter {
+            Some(kind) => vec![kind],
+            None => MemoryKind::all().to_vec(),
         };
-        // OR fallback: one decision for the whole corpus (see method doc).
-        if hits.is_empty() {
-            if let Some(expr) = or_expr {
-                if Some(&expr) != and_expr.as_ref() {
-                    hits = fetch(&expr)?;
+        for kind in buckets {
+            let compose = |business: &str| -> Option<String> {
+                if business == "\"\"" {
+                    return None;
+                }
+                let mut m = format!("({business})");
+                if let Some(hex) = &project_hex {
+                    m.push_str(&format!(" AND project:\"{hex}\""));
+                }
+                m.push_str(&format!(" AND kind:\"{}\"", kind.as_str()));
+                Some(m)
+            };
+            let (and_expr, or_expr) = (compose(&and_query), compose(&or_query));
+            let mut hits = match &and_expr {
+                Some(expr) => fetch(expr)?,
+                None => Vec::new(),
+            };
+            // OR fallback: a PER-BUCKET decision, judged on this kind's own
+            // AND results — other kinds' hits never gate it.
+            if hits.is_empty() {
+                if let Some(expr) = or_expr {
+                    if Some(&expr) != and_expr.as_ref() {
+                        hits = fetch(&expr)?;
+                    }
                 }
             }
-        }
 
-        // Decode → per-kind (main_rowid, raw) groups, preserving rank order.
-        let mut per_kind: [Vec<(i64, f64)>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        for hit in hits {
-            if let Some((kind, main_rowid)) = decode_fts_rowid(hit.rowid) {
-                per_kind[kind.index() as usize].push((main_rowid, hit.raw));
-            }
-        }
-
-        let conn = self.conn()?;
-        let mut out = UnifiedHits::default();
-        for (kind, group) in MemoryKind::all().into_iter().zip(per_kind) {
+            // Decode → (main_rowid, raw) preserving rank order. The MATCH
+            // column filter already scoped rows to `kind`; decode confirms
+            // the rowid slot anyway (defense against corrupt rows).
+            let group: Vec<(i64, f64)> = hits
+                .into_iter()
+                .filter_map(|hit| {
+                    decode_fts_rowid(hit.rowid)
+                        .filter(|(decoded, _)| *decoded == kind)
+                        .map(|(_, main_rowid)| (main_rowid, hit.raw))
+                })
+                .collect();
             if group.is_empty() {
                 continue;
             }

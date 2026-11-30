@@ -49,6 +49,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+      # Black-box MCP suite against the release binary (the script reads
+      # target/release/engram; jq/bc/python3 are preinstalled on runners).
+      # The isolated HOME keeps the suite off the runner's real ~/.engram.
+      - run: cargo build --release --locked
+      - run: HOME=$(mktemp -d) bash tests/integration_test.sh
 
   # Feature-gated code paths (jieba tokenization, semantic retrieval stubs,
   # HTTP transport) need their own test run — the default build compiles none

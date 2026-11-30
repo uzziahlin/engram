@@ -13,6 +13,54 @@ use std::collections::HashMap;
 /// that rank 1 vs rank 100 still matters.
 pub const RRF_K: f32 = 60.0;
 
+/// Relevance a candidate ranked ONLY in one arm can reach, at that arm's
+/// rank 0. Round-7 (v0.9-A) moved this from 0.5 to 0.7: at 0.5, a BM25-only
+/// rank-0 hit — including OR-fallback noise — EXACTLY tied a cosine-only
+/// rank-0 perfect semantic match (and any dual-armed noise beat it), so the
+/// paraphrase-shaped queries semantic search exists for were structurally
+/// suppressed. 0.7 rebalances: one perfect single signal is now worth 70% of
+/// full dual evidence instead of exactly half, while dual evidence keeps its
+/// strict priority (every dual lands in `(0.7, 1.0]`).
+pub const SINGLE_ARM_CEILING: f32 = 0.7;
+
+/// Minimum calibrated BM25 relevance (`SearchResult::relevance_score` — the
+/// per-query `raw/query_best` normalization times the query-term coverage
+/// factor) a candidate needs to enter the BM25 arm's rank sequence during
+/// semantic fusion. Below it the candidate STAYS in the result set (it still
+/// surfaces via the cosine arm or the reranker's static priors) — it just
+/// stops claiming BM25 arm ranks, because weak lexical evidence must not
+/// outrank a perfect semantic match.
+///
+/// Measured calibration (2026-11, eval corpus 28 rows + scale corpus 1120
+/// rows), which is why this is 0.7 and not the 0.4 first sketched for it:
+/// - true full-coverage matches (the AND path): 0.78–1.0;
+/// - weak but REAL partial matches (2-of-4 content tokens): 0.44–0.675;
+/// - OR-fallback noise — one rare-token fluke at normalized 1.0 — lands at
+///   `0.35 + 0.65/n_tokens`: 0.675 for 1-of-2, 0.567 for 1-of-3, down
+///   through 0.39–0.45 tails on the scale corpus. The round-7 review
+///   measured the same band as 0.51–0.68.
+///
+/// A 0.4 gate would have kept essentially the whole noise band (including
+/// the 0.55-fluke case round-7 pinned as a regression), and the fluke band
+/// overlaps the weak-partial band outright — the coverage factor cannot
+/// tell a rare-token fluke from a genuine 2-of-4 match (both normalize to
+/// ~0.675). 0.7 sits in the only measured gap (0.68, 0.78): everything at
+/// or below the noise band loses its arm; every measured full-coverage true
+/// match keeps it. Cost, accepted and stated: real partial matches with
+/// calibrated relevance in [0.44, 0.675] also lose the arm on the semantic
+/// path — they surface through the cosine arm instead (a partial lexical
+/// overlap usually implies one) or the reranker priors. The pure-BM25 path
+/// never gates: without an embedder there is no fusion and no suppression.
+pub const BM25_ARM_MIN_RELEVANCE: f32 = 0.7;
+
+/// Whether a candidate's calibrated BM25 relevance earns it a rank in the
+/// fusion's BM25 arm (see [`BM25_ARM_MIN_RELEVANCE`] for the measured
+/// rationale). Pure gating policy, split out so the round-7 regression test
+/// can pin the noise/genuine boundary without an embedder.
+pub fn bm25_arm_admits(calibrated_relevance: f32) -> bool {
+    calibrated_relevance >= BM25_ARM_MIN_RELEVANCE
+}
+
 /// Fuse multiple ranked lists of ids into one, by RRF: `score(id) = Σ 1/(k + rank)`.
 /// `rank` is the 0-based position within each input list. Returns ids sorted by
 /// fused score descending; equal scores break ties by id ascending so the
@@ -33,31 +81,50 @@ pub fn rrf_fuse(lists: &[Vec<String>], k: f32) -> Vec<String> {
     ids.into_iter().map(|(id, _)| id).collect()
 }
 
-/// Two-arm RRF relevance for semantic fusion: `1/(RRF_K + bm25_rank) +
-/// 1/(RRF_K + cosine_rank)`, each arm contributing only when the candidate
-/// actually ranked in that list. An ABSENT arm is missing evidence, not a
-/// last-place rank: a vector-only candidate's semantics is its only signal
-/// (and symmetrically for BM25-only candidates), so treating absence as
-/// rank-∞ would bury exactly the candidates fusion exists to surface.
+/// Two-arm RRF relevance for semantic fusion. Each arm contributes only when
+/// the candidate actually ranked in that list — an ABSENT arm is missing
+/// evidence, not a last-place rank: a vector-only candidate's semantics is
+/// its only signal (and symmetrically for BM25-only candidates), so treating
+/// absence as rank-∞ would bury exactly the candidates fusion exists to
+/// surface.
 ///
-/// Normalized to [0, 1] by the theoretical best `2/RRF_K` (both arms at
-/// rank 0 — ranks are 0-based, the same convention as [`rrf_fuse`], so the
-/// normalizer is `RRF_K / 2`, not `(RRF_K + 1) / 2`). The normalizer is a
-/// positive constant, hence order-preserving — deliberately chosen over a
-/// per-candidate-set min-max, which degenerates to 0/0 when all candidates
-/// tie and makes absolute values depend on the set. A single-signal
-/// candidate therefore caps at 0.5: one arm carries at most half the
-/// possible evidence.
+/// Normalization (round-7 v0.9-A, replacing the flat `×RRF_K/2` that capped
+/// every single-signal candidate at 0.5) is CLASS-WISE, because the two
+/// fixed anchors — dual-arm full evidence = 1.0 and single-arm rank-0 = 0.7
+/// ([`SINGLE_ARM_CEILING`]) — cannot both come from one linear scale of the
+/// raw sum:
 ///
-/// Why ranks instead of the old `max(normalized_bm25, cosine)`: embedding
+/// - both arms present: `0.7 + 0.3 × raw/(2/RRF_K)` — the raw reciprocal sum
+///   relative to the dual-arm maximum, so `(0, 0)` → 1.0 and the within-dual
+///   ordering is exactly the raw RRF ordering;
+/// - one arm present: `0.7 × RRF_K/(RRF_K + rank)` — rank-0 is exactly the
+///   0.7 ceiling for EITHER arm (BM25-only and cosine-only are symmetric),
+///   decaying to 0 as the rank deepens;
+/// - no arm: 0.0.
+///
+/// Consequences, all pinned by tests: any dual-armed candidate strictly
+/// beats any single-armed one (`(0.7, 1.0]` vs `[0, 0.7]`), and each class
+/// is order-preserving in its ranks. The deliberate tradeoff (same
+/// class-priority the 0.5-ceiling design had, just rebalanced): a weak dual
+/// can outrank a strong single — dual evidence is structurally preferred,
+/// the 0.7 floor just keeps the crush proportionate (dual(0,1) is 1.42× a
+/// perfect single now, where the old scale made it 1.98×).
+///
+/// Why ranks instead of the pre-RRF `max(normalized_bm25, cosine)`: embedding
 /// cosine has a heavy noise floor (MiniLM scores unrelated pairs 0.25-0.45,
 /// right where calibrated BM25 scores for weak-but-real matches land), so
 /// max-injection let pure noise override real lexical evidence. Ranks are
 /// scale-blind by construction — a noise-floor cosine can at best earn its
 /// own arm's rank, never overwrite the other arm's.
 pub fn rrf_two_arm(bm25_rank: Option<usize>, cosine_rank: Option<usize>) -> f32 {
-    let arm = |rank: Option<usize>| rank.map(|r| 1.0 / (RRF_K + r as f32)).unwrap_or(0.0);
-    (arm(bm25_rank) + arm(cosine_rank)) * RRF_K / 2.0
+    let arm = |rank: usize| 1.0 / (RRF_K + rank as f32);
+    match (bm25_rank, cosine_rank) {
+        (Some(r1), Some(r2)) => {
+            SINGLE_ARM_CEILING + (1.0 - SINGLE_ARM_CEILING) * (arm(r1) + arm(r2)) * RRF_K / 2.0
+        }
+        (Some(r), None) | (None, Some(r)) => SINGLE_ARM_CEILING * RRF_K / (RRF_K + r as f32),
+        (None, None) => 0.0,
+    }
 }
 
 #[cfg(test)]
@@ -100,7 +167,10 @@ mod tests {
             noise.1.max(noise.0) > true_match.1.max(true_match.0),
             "precondition: under max() the noise doc (0.42) outranks the match (0.35)"
         );
-        // New semantics: strong BM25 + weak cosine vs absent BM25 + top cosine.
+        // Semantics: strong BM25 + weak cosine vs absent BM25 + top cosine.
+        // (The noise doc here would ALSO fail the BM25-arm gate in the real
+        // fuse path — no BM25 hit means no arm at all — but the pure function
+        // is asserted at its own level: dual evidence beats a perfect single.)
         let rrf_true = rrf_two_arm(Some(0), Some(10));
         let rrf_noise = rrf_two_arm(None, Some(0));
         assert!(
@@ -143,17 +213,99 @@ mod tests {
         }
     }
 
-    /// Bounded [0, 1]; dual evidence outranks any single arm (a single arm
-    /// caps at 0.5 — half the possible evidence).
+    /// The round-7 v0.9-A invariants, replacing the 0.5-ceiling ones: dual
+    /// full evidence = 1.0; EITHER single arm at rank 0 = exactly 0.7
+    /// (symmetric — the whole point of the v0.9-A fix); no arm = 0; every
+    /// dual-armed candidate strictly beats every single-armed one, at ANY
+    /// rank combination; the band structure is (0.7, 1.0] vs [0, 0.7].
     #[test]
     fn rrf_bounds_and_single_arm_ceiling() {
         assert!((rrf_two_arm(Some(0), Some(0)) - 1.0).abs() < 1e-6);
-        assert!((rrf_two_arm(Some(0), None) - 0.5).abs() < 1e-6);
-        assert!((rrf_two_arm(None, Some(0)) - 0.5).abs() < 1e-6);
+        // Single-arm symmetry: a BM25-only true match and a cosine-only
+        // perfect match are worth EXACTLY the same — under the old 0.5
+        // ceiling the BM25 side could only tie or (with any cosine rank on
+        // the noise) win, which is what structurally suppressed paraphrases.
+        assert!((rrf_two_arm(Some(0), None) - SINGLE_ARM_CEILING).abs() < 1e-6);
+        assert!((rrf_two_arm(None, Some(0)) - SINGLE_ARM_CEILING).abs() < 1e-6);
         assert_eq!(rrf_two_arm(None, None), 0.0);
         assert!(rrf_two_arm(Some(0), Some(1)) < 1.0);
-        // Dual evidence always beats either arm alone at the same ranks.
-        assert!(rrf_two_arm(Some(0), Some(40)) > rrf_two_arm(Some(0), None));
-        assert!(rrf_two_arm(Some(40), Some(0)) > rrf_two_arm(None, Some(0)));
+        // Dual evidence strictly beats either arm alone at ANY rank pair —
+        // including deep-rank duals vs the strongest single.
+        for r in [1usize, 5, 25, 60, 200] {
+            assert!(
+                rrf_two_arm(Some(0), Some(r)) > rrf_two_arm(Some(0), None),
+                "dual (0,{r}) must beat single bm25 rank 0"
+            );
+            assert!(
+                rrf_two_arm(Some(r), Some(0)) > rrf_two_arm(None, Some(0)),
+                "dual ({r},0) must beat single cosine rank 0"
+            );
+        }
+        // And the dual band's infimum stays above the single band's maximum.
+        let weakest_dual = rrf_two_arm(Some(500), Some(500));
+        assert!(
+            weakest_dual > rrf_two_arm(Some(0), None),
+            "weakest dual {weakest_dual} must still beat a perfect single"
+        );
+    }
+
+    /// Round-7 P1-1 regression, at the fusion level: BM25 OR-fallback noise
+    /// (calibrated relevance 0.55, arm rank 0) must NOT claim a BM25 arm, so
+    /// a cosine-only rank-0 perfect semantic match wins — under the old code
+    /// the noise kept rank 0 and either tied the 0.5-capped cosine match or
+    /// (with any cosine rank of its own) beat it outright.
+    #[test]
+    fn round7_bm25_noise_below_gate_cannot_suppress_perfect_cosine_match() {
+        let noise_relevance = 0.55f32;
+        // Gate: the noise keeps its result-set slot but loses the arm.
+        assert!(
+            !bm25_arm_admits(noise_relevance),
+            "relevance 0.55 (measured OR-fallback noise band 0.39-0.675) must not enter the arm"
+        );
+        let noise_bm25_arm = if bm25_arm_admits(noise_relevance) {
+            Some(0usize)
+        } else {
+            None
+        };
+        // Noise: no BM25 arm, no cosine rank either (pure lexical fluke) →
+        // fused relevance 0.0, survives only on reranker priors.
+        let noise_fused = rrf_two_arm(noise_bm25_arm, None);
+        // True paraphrase match: cosine rank 0, nothing lexical.
+        let match_fused = rrf_two_arm(None, Some(0));
+        assert!(
+            match_fused > noise_fused,
+            "cosine-only perfect match ({match_fused}) must beat gated BM25 noise ({noise_fused})"
+        );
+        // Under the PRE-v0.9-A code this same noise held arm rank 0 and
+        // scored raw(1/RRF_K) × RRF_K/2 = 0.5 — exactly the old cosine-only
+        // cap, so the noise TIED the perfect semantic match (and any cosine
+        // rank on the noise pushed it strictly above). Pinned so the test
+        // cannot rot into a tautology.
+        let old_noise_single_arm_rank0 = (1.0 / RRF_K) * RRF_K / 2.0;
+        assert!((old_noise_single_arm_rank0 - 0.5).abs() < 1e-6);
+    }
+
+    /// Gate boundary, pinned to the measured calibration: full-coverage true
+    /// matches (measured ≥ 0.78) are admitted; the top of the measured
+    /// noise/fluke band (0.675 = a 1-of-2-token fluke at normalized 1.0, and
+    /// coincidentally also the best 2-of-4 partial) and everything below is
+    /// not. The exact 0.7 boundary is admitted (>=, not >) — a candidate
+    /// whose lexical evidence alone matches a perfect semantic match has
+    /// earned the arm.
+    #[test]
+    fn bm25_arm_gate_boundary_matches_measured_bands() {
+        assert!(bm25_arm_admits(1.0));
+        assert!(
+            bm25_arm_admits(0.78),
+            "weakest measured full-coverage true match"
+        );
+        assert!(
+            bm25_arm_admits(BM25_ARM_MIN_RELEVANCE),
+            "boundary is inclusive"
+        );
+        assert!(!bm25_arm_admits(0.675), "top of the measured fluke band");
+        assert!(!bm25_arm_admits(0.55), "the round-7 regression noise value");
+        assert!(!bm25_arm_admits(0.39), "scale-corpus junk tail");
+        assert!(!bm25_arm_admits(0.0));
     }
 }

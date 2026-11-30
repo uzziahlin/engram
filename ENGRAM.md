@@ -4,8 +4,12 @@ This project uses **engram**, a local MCP memory server, for long-term
 engineering memory. Its tools are in your MCP tool list — use them
 proactively, don't wait to be asked. Every call needs project_id: "engram".
 
-**Session rhythm:** before starting a task, search_memory for prior context;
-after finishing meaningful work, write the matching memory below.
+**Session rhythm:** at session start, call `session_brief` (one call returns
+the project's decisions, recent failures, procedures, and pending reflection
+suggestions — pass the task as `focus` to also get top search hits); before
+starting a task, search_memory for prior context; after finishing meaningful
+work, write the matching memory below. When a search result actually helped,
+call `mark_relevance` on it — that is the signal future rankings learn from.
 
 ## When to WRITE
 - Finished a feature/task → create_episodic
@@ -15,10 +19,26 @@ after finishing meaningful work, write the matching memory below.
 - Established a workflow/convention → create_procedural (steps)
 
 ## When to READ
+- At session start → session_brief (one call: decisions + failures + procedures + suggestions)
 - Before a new task → search_memory
-- Before modifying a file → related_files
+- Before modifying a file → related_files (returns the touching memories with
+  type + summary — fetch more via get_memory)
 - Need design background → architectural_decisions
 - Avoid repeating past bugs → recent_failures
+- Distill raw sessions → distill_backlog (raw session-import memories oldest
+  first, with age/error/file signal per item — the material list that the
+  `engram.distill` prompt consumes)
+
+## When to REFINE (turn raw into knowledge)
+- session_brief reports "N raw session-import memories awaiting distillation"
+  (or `distill_backlog` reports total > 0) → run the `engram.distill` prompt:
+  it picks the oldest items via distill_backlog, converts raw session dumps
+  into typed memories (decisions, failures with root cause, procedures), then
+  forgets/merges the raw ones. The backlog only reaches 0 after real
+  distillation — leaving the `distilled` tag off keeps raw dumps counted.
+- session_brief lists pending reflection suggestions → review via
+  `list_suggestions`, then `confirm_suggestion` / `reject_suggestion`
+  (quality bar: only confirm rules you would actually follow).
 
 ## Search tips (`search_memory`)
 

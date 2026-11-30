@@ -140,6 +140,87 @@ mod tests {
         assert_eq!(c.model_id, "sentence-transformers/all-MiniLM-L6-v2");
         assert_eq!(c.top_k, 50);
         assert!(c.model_path.is_none());
+        assert!((c.min_cosine - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn min_cosine_out_of_range_is_rejected() {
+        let dir = std::env::temp_dir();
+        for bad in ["1.5", "-0.1"] {
+            let path = dir.join("engram_min_cosine_test.toml");
+            std::fs::write(&path, format!("[semantic]\nmin_cosine = {bad}\n")).unwrap();
+            assert!(
+                Config::load_from_file(&path).is_err(),
+                "min_cosine {bad} must fail validation"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// Pin `known_section_keys` to the actual serde field sets: a struct
+    /// field added without updating the table fails here, and the unknown-key
+    /// warning goes stale with it. Every Option must be filled before
+    /// serializing — toml cannot represent None.
+    #[test]
+    fn known_section_keys_match_serde_fields() {
+        let mut config = Config::default();
+        config.semantic.model_path = Some(PathBuf::from("model-dir"));
+        let parsed = toml::Value::try_from(&config).expect("config serializes to toml");
+        let table = parsed.as_table().expect("top-level table");
+        for (section, value) in table {
+            let fields = value.as_table().expect("section table").keys().cloned();
+            let known = Config::known_section_keys(section);
+            for f in fields {
+                assert!(
+                    known.contains(&f.as_str()),
+                    "[{section}] serde field '{f}' is missing from known_section_keys — add it so unknown-key warnings stay accurate"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_keys_reports_typos_and_tolerates_rrf_k() {
+        let parsed: toml::Value = toml::from_str(
+            r#"
+[sotrage]                       # typo'd section
+database_path = "x"
+[retrieval]
+defalut_limit = 5               # typo'd key
+default_limit = 10              # fine
+[semantic]
+rrf_k = 60                      # tolerated historical key
+enabled = false
+unknown_future_key = 1          # not tolerated
+"#,
+        )
+        .unwrap();
+        let mut unknown = Config::unknown_keys(&parsed);
+        unknown.sort(); // toml tables iterate in key order, not file order
+        assert_eq!(
+            unknown,
+            vec![
+                "[sotrage]".to_string(),
+                "retrieval.defalut_limit".to_string(),
+                "semantic.unknown_future_key".to_string()
+            ],
+            "{unknown:?}"
+        );
+    }
+
+    #[test]
+    fn load_from_file_warns_but_accepts_unknown_keys() {
+        let dir = std::env::temp_dir();
+        let config_path = dir.join("engram_unknown_key_test_config.toml");
+        std::fs::write(
+            &config_path,
+            "[retrieval]\nwrite_dedup = true\ndefalut_limit = 10\n[semantic]\nrrf_k = 60\n",
+        )
+        .unwrap();
+        // Must load fine (warn only) — the tolerated key and the typo do not block startup.
+        let config = Config::load_from_file(&config_path).expect("unknown keys warn, never fail");
+        let _ = std::fs::remove_file(&config_path);
+        assert!(config.retrieval.write_dedup);
     }
 }
 
@@ -280,8 +361,8 @@ impl McpConfig {
 /// release binary self-contained; only takes effect with `--features semantic`.
 ///
 /// NOTE: the old `rrf_k` knob was removed — it had no observable effect
-/// (fusion is max-injection of cosine/BM25 and the reranker fully re-sorts).
-/// Configs still carrying `rrf_k` keep parsing; the key is ignored.
+/// (rank-based fusion is scale-blind, see `retrieval::fusion`). Configs still
+/// carrying `rrf_k` keep parsing; the key is ignored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SemanticConfig {
     #[serde(default)]
@@ -294,6 +375,15 @@ pub struct SemanticConfig {
     pub model_path: Option<PathBuf>,
     #[serde(default = "SemanticConfig::default_top_k")]
     pub top_k: usize,
+    /// Cosine floor for the vector arm: candidates below it never enter the
+    /// vector ranking nor get materialized as vector-only hits (round-7
+    /// P1-2 — without a floor, MiniLM's noise floor made every query
+    /// "match" ~top_k documents and zero-hit queries return filler). 0.25
+    /// sits just under MiniLM's measured noise floor (unrelated pairs score
+    /// 0.25-0.45): raise it if your corpus produces noisy weak hits, lower
+    /// it only if genuinely relevant memories are being dropped.
+    #[serde(default = "SemanticConfig::default_min_cosine")]
+    pub min_cosine: f32,
 }
 
 impl Default for SemanticConfig {
@@ -303,6 +393,7 @@ impl Default for SemanticConfig {
             model_id: Self::default_model_id(),
             model_path: None,
             top_k: Self::default_top_k(),
+            min_cosine: Self::default_min_cosine(),
         }
     }
 }
@@ -313,6 +404,9 @@ impl SemanticConfig {
     }
     fn default_top_k() -> usize {
         50
+    }
+    fn default_min_cosine() -> f32 {
+        0.25
     }
 }
 
@@ -396,11 +490,101 @@ pub struct SecurityConfig {
     pub allowed_roots: Vec<PathBuf>,
 }
 
+/// Top-level section names of `Config` (the serde field set of the root
+/// struct). `warn_unknown_keys` consults this plus [`Config::known_section_keys`].
+const KNOWN_ROOT_KEYS: &[&str] = &[
+    "storage",
+    "retrieval",
+    "context",
+    "mcp",
+    "semantic",
+    "reflection",
+    "security",
+    "http",
+];
+
+/// Keys tolerated but NOT part of the schema: historical names that were
+/// removed, listed as `(section, key)` so a typo anywhere else still warns.
+/// `rrf_k` tuned the pre-RRF max-injection fusion constant; it never had an
+/// observable effect (rank-based fusion is scale-blind — see the
+/// `[semantic]` note below), and configs still carrying it keep parsing.
+const TOLERATED_KEYS: &[(&str, &str)] = &[("semantic", "rrf_k")];
+
 impl Config {
+    /// Serde field names of each config section, mirroring the structs above.
+    /// Pinned against the actual serde field sets by
+    /// `known_section_keys_match_serde_fields` — a new field that misses this
+    /// table fails that test, so unknown-key warnings cannot go stale.
+    fn known_section_keys(section: &str) -> &'static [&'static str] {
+        match section {
+            "storage" => &["database_path", "query_log_retention_days"],
+            "retrieval" => &[
+                "default_limit",
+                "recency_half_life_days",
+                "intent_routing",
+                "graph_expansion",
+                "write_dedup",
+                "weight_relevance",
+                "weight_recency",
+                "weight_importance",
+                "weight_type",
+            ],
+            "context" => &["context_window_tokens", "memory_budget_percent"],
+            "mcp" => &["worker_threads"],
+            "semantic" => &["enabled", "model_id", "model_path", "top_k", "min_cosine"],
+            "reflection" => &["min_occurrences", "agent_confirm"],
+            "security" => &["allowed_roots"],
+            "http" => &["enabled", "bind", "auth_token"],
+            _ => &[],
+        }
+    }
+
+    /// Paths of config keys absent from the schema: top-level sections as
+    /// `[name]`, inner keys as `section.key`. Tolerated historical keys are
+    /// excluded. Split from the warning side so tests can assert the list.
+    fn unknown_keys(parsed: &toml::Value) -> Vec<String> {
+        let mut unknown = Vec::new();
+        let Some(table) = parsed.as_table() else {
+            return unknown;
+        };
+        for (key, value) in table {
+            if !KNOWN_ROOT_KEYS.contains(&key.as_str()) {
+                unknown.push(format!("[{key}]"));
+                continue;
+            }
+            let known = Self::known_section_keys(key);
+            if let Some(sub) = value.as_table() {
+                for sk in sub.keys() {
+                    if !known.contains(&sk.as_str())
+                        && !TOLERATED_KEYS.iter().any(|(s, k)| s == key && k == sk)
+                    {
+                        unknown.push(format!("{key}.{sk}"));
+                    }
+                }
+            }
+        }
+        unknown
+    }
+
+    /// Warn (never fail) about config keys the schema does not know. Serde
+    /// silently drops them, which used to turn a typo'd section/key into a
+    /// no-op knob running on defaults. `deny_unknown_fields` would break
+    /// forward/backward compatibility (older/newer binaries meeting newer/
+    /// older configs), so a warning is the whole contract.
+    fn warn_unknown_keys(parsed: &toml::Value) {
+        for path in Self::unknown_keys(parsed) {
+            tracing::warn!(
+                "ignored unknown config key: {path} (not in the schema; check for a typo)"
+            );
+        }
+    }
+
     /// Load configuration from a TOML file, falling back to defaults for missing fields.
     pub fn load_from_file(path: &std::path::Path) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let mut config: Config = toml::from_str(&content)?;
+        let parsed: toml::Value = toml::from_str(&content)?;
+        Self::warn_unknown_keys(&parsed);
+        let mut config: Config = Config::deserialize(parsed)?;
         // User-facing config paths may use the `~` home shorthand (e.g. "~/.engram/memory.db").
         // `~` is a shell convention, not an OS path feature — if left unexpanded, SQLite treats
         // it as a relative path and creates a literal `~/` directory under the process cwd.
@@ -495,6 +679,16 @@ impl Config {
         }
         if (self.semantic.enabled || cfg!(feature = "semantic")) && self.semantic.top_k == 0 {
             anyhow::bail!("semantic.top_k must be >= 1, got 0");
+        }
+        // NaN would make every `>= min_cosine` comparison false (the vector
+        // arm silently vanishes); a value above 1.0 or below 0 is nonsense
+        // for a cosine similarity.
+        if !self.semantic.min_cosine.is_finite() || !(0.0..=1.0).contains(&self.semantic.min_cosine)
+        {
+            anyhow::bail!(
+                "semantic.min_cosine must be between 0.0 and 1.0, got {}",
+                self.semantic.min_cosine
+            );
         }
         Ok(())
     }

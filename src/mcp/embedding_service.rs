@@ -21,6 +21,20 @@ pub struct ReindexReport {
     pub dry_run: bool,
 }
 
+/// Local directory the model lives in: the explicit `model_path` override, or
+/// the default cache location `~/.engram/models/<model basename>`. Shared by
+/// [`EmbeddingService::init_embedder`] and the startup prefetch in `main.rs`
+/// so the two can never disagree about where the files are.
+#[cfg(feature = "semantic")]
+pub(crate) fn model_dir(config: &crate::config::SemanticConfig) -> std::path::PathBuf {
+    config.model_path.clone().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(".engram/models")
+            .join(config.model_id.rsplit('/').next().unwrap_or("model"))
+    })
+}
+
 pub struct EmbeddingService {
     #[cfg(feature = "semantic")]
     embedder: std::sync::Mutex<EmbedderSlot>,
@@ -235,12 +249,7 @@ impl EmbeddingService {
         if !config.enabled {
             return None;
         }
-        let dir = config.model_path.clone().unwrap_or_else(|| {
-            dirs::home_dir()
-                .unwrap_or_default()
-                .join(".engram/models")
-                .join(config.model_id.rsplit('/').next().unwrap_or("model"))
-        });
+        let dir = model_dir(config);
         // Only auto-fetch when no explicit path was given (air-gapped users
         // provide model_path and we never touch the network).
         if config.model_path.is_none() {
@@ -454,20 +463,36 @@ impl EmbeddingService {
     /// wildcard-aware `fetch_by_ids`) so they can surface even when BM25
     /// missed them entirely.
     ///
-    /// Fusion semantics — two-arm RRF: a candidate's relevance becomes
+    /// Fusion semantics — two-arm RRF with two quality gates (round-7
+    /// v0.9-A). A candidate's relevance becomes
     /// `fusion::rrf_two_arm(bm25_rank, cosine_rank)` — the reciprocal-rank
-    /// fusion of the BM25 ranking (the caller's input order) and the vector
-    /// ranking, each arm contributing only when the candidate actually
-    /// ranked in it (absent arm = missing evidence, not last place —
-    /// semantics is a vector-only candidate's ONLY signal). Normalized to
-    /// [0,1] with a single-signal ceiling of 0.5 (see `rrf_two_arm`).
-    /// Rationale: the previous max-injection (`max(normalized_bm25,
-    /// cosine)`) was scale-blind in the worst way — MiniLM's cosine noise
-    /// floor (0.25-0.45 for unrelated pairs) sits exactly where calibrated
-    /// weak BM25 matches land, so enabling semantic search effectively
-    /// switched BM25 off for the whole vector neighborhood. Ranks cannot
-    /// override each other's scale; they only add. The reranker consumes
-    /// this as its relevance input with unchanged weights.
+    /// fusion of the BM25 ranking and the vector ranking, each arm
+    /// contributing only when the candidate actually ranked in it (absent
+    /// arm = missing evidence, not last place — semantics is a vector-only
+    /// candidate's ONLY signal). Single-arm rank-0 is worth exactly 0.7 for
+    /// EITHER arm (symmetric), full dual evidence 1.0 (see `rrf_two_arm`).
+    /// The gates decide WHO gets an arm at all:
+    ///
+    /// - **BM25-arm gate** (`fusion::bm25_arm_admits`): candidates whose
+    ///   calibrated BM25 relevance is below `fusion::BM25_ARM_MIN_RELEVANCE`
+    ///   keep their result-set slot but do NOT enter the BM25 arm's rank
+    ///   sequence — OR-fallback noise must not claim rank 0 over a perfect
+    ///   semantic match. They surface via the cosine arm or the reranker's
+    ///   static priors.
+    /// - **Vector-arm gate** (`min_cosine`): `top_k_cosine` results below
+    ///   the configured cosine floor are dropped ONCE here, which covers
+    ///   both consumers — the vector ARM ranking (no rank for noise) and
+    ///   the vector-only MATERIALIZATION below (noise is never fetched
+    ///   back into the result set). Without a floor MiniLM's noise floor
+    ///   made every query "match" ~top_k documents and a zero-hit query
+    ///   return filler (round-7 P1-2).
+    ///
+    /// Rationale for rank-based fusion over the older
+    /// `max(normalized_bm25, cosine)`: cosine's noise floor sits exactly
+    /// where calibrated weak BM25 matches land, so max-injection let noise
+    /// override lexical evidence. Ranks cannot override each other's scale;
+    /// they only add. The reranker consumes the fused relevance with
+    /// unchanged weights.
     ///
     /// Explicit filters (`memory_type`/`tags`/`before`) apply to vector-only
     /// candidates too — the vector path must not bypass them.
@@ -518,18 +543,34 @@ impl EmbeddingService {
             .collect();
         // Borrow the vectors instead of cloning every one (the old path
         // duplicated the whole project's blobs per query). `cosine_ranked`
-        // keeps top_k_cosine's descending order — the vector ARM ranking.
-        let cosine_ranked = crate::retrieval::vector::top_k_cosine(
+        // keeps top_k_cosine's descending order — the vector ARM ranking,
+        // after the min_cosine floor: everything below it is dropped so the
+        // arm ranking AND the vector-only materialization below both see
+        // only candidates the embedder actually vouches for.
+        let min_cosine = self.lazy_config.min_cosine;
+        let mut cosine_ranked = crate::retrieval::vector::top_k_cosine(
             &query_vec,
             loaded.iter().map(|(id, _, v)| (id.as_str(), v.as_slice())),
             top_k,
         );
+        cosine_ranked.retain(|(_, score)| *score >= min_cosine);
 
-        // Materialize vector-only candidates that survive the caller's
-        // explicit filters, exactly like the BM25 side did.
-        let bm25_ids: Vec<String> = bm25.iter().map(|r| r.id.clone()).collect();
+        // BM25 arm gate: sub-threshold candidates stay in the result set
+        // (they can still rank via the cosine arm) but never claim a BM25
+        // rank — see `fusion::BM25_ARM_MIN_RELEVANCE` for the measured
+        // calibration behind the threshold.
+        let bm25_ids: Vec<String> = bm25
+            .iter()
+            .filter(|r| crate::retrieval::fusion::bm25_arm_admits(r.relevance_score))
+            .map(|r| r.id.clone())
+            .collect();
         let mut by_id: HashMap<String, SearchResult> =
             bm25.into_iter().map(|r| (r.id.clone(), r)).collect();
+
+        // Materialize vector-only candidates that survive the caller's
+        // explicit filters, exactly like the BM25 side did. `cosine_ranked`
+        // is already floor-filtered, so noise below `min_cosine` is never
+        // materialized (the second half of the vector-arm gate).
         let missing: Vec<(String, String)> = cosine_ranked
             .iter()
             .map(|(id, _)| id)
@@ -545,9 +586,10 @@ impl EmbeddingService {
             }
         }
 
-        // RRF relevance: the BM25 arm ranks by the caller's input order
-        // (BM25-sorted — filters retain order), the vector arm by cosine
-        // order. Candidates absent from an arm keep the other arm alone.
+        // RRF relevance: the BM25 arm ranks by the gated caller's input
+        // order (BM25-sorted — filters retain order), the vector arm by
+        // cosine order. Candidates absent from an arm keep the other arm
+        // alone; absent from BOTH = 0.0 → reranker priors only.
         let bm25_rank_of: HashMap<&str, usize> = bm25_ids
             .iter()
             .enumerate()
@@ -665,8 +707,9 @@ mod tests {
 
         // Query embedding equals v1's embedding (same text) → v1 must be
         // materialized as a vector-only hit. Under two-arm RRF a single-arm
-        // candidate at rank 0 scores exactly 0.5 (the single-signal ceiling:
-        // half the possible evidence), NOT the old max()'s cosine ~1.0.
+        // candidate at rank 0 scores exactly 0.7 (the single-arm ceiling,
+        // symmetric across arms since v0.9-A), NOT the old max()'s cosine
+        // ~1.0 nor the pre-v0.9-A 0.5.
         let fused = svc
             .fuse(
                 &repo,
@@ -682,8 +725,8 @@ mod tests {
         assert_eq!(fused.len(), 2, "vector-only hit must be materialized");
         let v1 = fused.iter().find(|r| r.id == "v1").unwrap();
         assert!(
-            (v1.relevance_score - 0.5).abs() < 1e-4,
-            "single-arm rank-0 candidate must score the 0.5 ceiling, got {}",
+            (v1.relevance_score - 0.7).abs() < 1e-4,
+            "single-arm rank-0 candidate must score the 0.7 ceiling, got {}",
             v1.relevance_score
         );
         // v2 is BM25 rank 0 AND present in the vector list (rank 1 of 2):
@@ -696,6 +739,43 @@ mod tests {
             v2.relevance_score
         );
         assert!(v2.relevance_score > v1.relevance_score);
+    }
+
+    /// Round-7 P1-2 regression: with `min_cosine` (default 0.25), a vector
+    /// arm whose every candidate sits below the floor is EMPTY — nothing is
+    /// ranked and nothing vector-only is materialized, so a query with no
+    /// real semantic match returns NOTHING instead of filler. A zero-vector
+    /// stub stands in for "every cosine below the floor" (`cosine()` is 0.0
+    /// on zero-norm input); without the gate this query returned the
+    /// document as a rank-0 vector hit.
+    #[test]
+    fn vector_arm_below_min_cosine_is_empty_not_filler() {
+        struct ZeroEmbedder;
+        impl crate::retrieval::embedding::EmbeddingProvider for ZeroEmbedder {
+            fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+                Ok(texts.iter().map(|_| vec![0.0f32; 4]).collect())
+            }
+            fn dim(&self) -> usize {
+                4
+            }
+            fn model_id(&self) -> &str {
+                "zero-model"
+            }
+        }
+        let repo = MemoryRepository::new_in_memory().unwrap();
+        repo.initialize_schema().unwrap();
+        repo.create_episodic(&mem("v1", "alpha")).unwrap();
+
+        let svc = EmbeddingService::with_embedder(Box::new(ZeroEmbedder));
+        svc.index(&repo, "episodic", "v1", "p", "alpha");
+        let fused = svc
+            .fuse(&repo, "unrelated garbage", "p", vec![], 5, None, &[], None)
+            .unwrap();
+        assert!(
+            fused.is_empty(),
+            "below-floor vector arm must not materialize filler, got {:?}",
+            fused.iter().map(|r| r.id.clone()).collect::<Vec<_>>()
+        );
     }
 
     #[test]

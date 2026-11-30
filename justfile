@@ -17,7 +17,7 @@
 #   install_dir  install location for the binary   (default ~/.engram/bin)
 #   data_dir     engram database / state directory  (default ~/.engram)
 #   clients      MCP clients to configure: "auto" or a space-separated subset of
-#                {claude cursor windsurf codex}     (default auto)
+#                {claude cursor windsurf codex gemini}   (default auto)
 #   purge        with `uninstall`, set to 1 to also remove data_dir
 
 home        := env_var('HOME')

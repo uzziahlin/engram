@@ -1541,11 +1541,28 @@ impl MemoryToolProvider for DefaultMemoryProvider {
             &input.project_id,
             chrono::Utc::now().timestamp(),
         )? {
-            Some(proc_id) => Ok(serde_json::json!({
-                "id": input.id,
-                "status": "confirmed",
-                "procedural_id": proc_id,
-            })),
+            Some(proc_id) => {
+                // Semantic parity with the CLI confirm path (cli/commands.rs):
+                // the promoted procedural memory must be visible to vector
+                // search right away, not only after a manual `engram reindex`.
+                // No-op when the embedder is absent; compiled out without the
+                // feature.
+                #[cfg(feature = "semantic")]
+                if let Some(mem) = repo.get_procedural(&proc_id, &input.project_id)? {
+                    self.embedding.index(
+                        repo,
+                        "procedural",
+                        &mem.id,
+                        &mem.project_id,
+                        &mem.embedding_text(),
+                    );
+                }
+                Ok(serde_json::json!({
+                    "id": input.id,
+                    "status": "confirmed",
+                    "procedural_id": proc_id,
+                }))
+            }
             None => anyhow::bail!(
                 "no pending suggestion '{}' in project '{}'",
                 input.id,

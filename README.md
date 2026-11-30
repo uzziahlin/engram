@@ -45,7 +45,7 @@ AI coding assistants are powerful — but they forget everything between session
 curl -fsSL https://raw.githubusercontent.com/uzziahlin/engram/main/install.sh | sh
 ```
 
-This downloads the prebuilt binary for your platform, installs it to `~/.engram/bin/engram`, initializes the database, and **auto-configures any MCP client it detects** (Claude Code, Cursor, Windsurf, Codex CLI). Just restart your editor afterward.
+This downloads the prebuilt binary for your platform, installs it to `~/.engram/bin/engram`, initializes the database, and **auto-configures any MCP client it detects** (Claude Code, Cursor, Windsurf, Codex CLI, Gemini CLI). Just restart your editor afterward.
 
 **Supported platforms** (auto-detected by the installer):
 
@@ -54,6 +54,7 @@ This downloads the prebuilt binary for your platform, installs it to `~/.engram/
 | macOS | Apple Silicon | `aarch64-apple-darwin` |
 | macOS | Intel | `x86_64-apple-darwin` |
 | Linux | x86_64 | `x86_64-unknown-linux-gnu` |
+| Linux | ARM64 | `aarch64-unknown-linux-gnu` |
 | Windows | x86_64 (WSL / Git Bash) | `x86_64-pc-windows-msvc` |
 
 The release binary is self-contained — SQLite is bundled and the git library is pure-Rust, so there are **no system OpenSSL/libgit2 dependencies** to install.
@@ -315,6 +316,7 @@ All tools require a `project_id` parameter for multi-project isolation. `search_
 | Tool | Description | Key Parameters |
 |------|-------------|----------------|
 | `session_brief` | One-call context assembly for session start: key decisions, recent failures, active procedures, pending reflection suggestions (+ optional focused search hits) as a text brief + structured sections, within the memory token budget | `project_id`, `focus` |
+| `distill_backlog` | Prioritized worklist for the distill loop: raw `session-import` memories awaiting distillation, oldest first, each with `age_days`, `error_count`/`file_count` signals and a content preview | `project_id` |
 | `search_memory` | Full-text search across all memory types — results carry each memory's full payload (root_cause/fix, rationale/tradeoffs, steps…) | `query`, `limit`, `memory_type`, `tags`, `before` |
 | `get_memory` | Fetch one memory's complete record by id | `memory_type`, `id` |
 | `related_files` | Find entities related to a file via relationship graph | `file`, `project_id` |
@@ -347,6 +349,15 @@ All tools require a `project_id` parameter for multi-project isolation. `search_
 | `forget_batch` | Archive by tags/before date (dry-run by default) | `project_id`, `memory_type`, `tags`, `before`, `apply` |
 | `list_archived` | List archived (soft-deleted) memories | `project_id`, `memory_type`, `limit` |
 | `consolidate_memories` | Detect and archive near-duplicate memories (dry-run by default) | `project_id`, `include_near_dup`, `apply` |
+
+### Reflection Tools
+
+| Tool | Description | Key Parameters |
+|------|-------------|----------------|
+| `reflect` | Scan active failures for recurring tags and propose preventive procedural rules; dry-run by default, `apply` persists them as pending suggestions | `project_id`, `apply`, `min_occurrences` |
+| `list_suggestions` | List pending reflection proposals awaiting confirmation | `project_id` |
+| `confirm_suggestion` | Promote a pending proposal into a searchable procedural memory (gated by `[reflection] agent_confirm`) | `project_id`, `id` |
+| `reject_suggestion` | Discard a pending proposal without creating a procedural memory | `project_id`, `id` |
 
 ### Prompts
 
@@ -388,6 +399,7 @@ memory_budget_percent = 15               # % of context for memories
 worker_threads = 1                       # Concurrent request handlers (default 1 = FIFO sequential; raise only if your client pipelines independent requests)
 
 [reflection]
+min_occurrences = 3                     # minimum active failures sharing a tag before a preventive rule is proposed
 agent_confirm = true                    # false → the MCP confirm_suggestion tool refuses; suggestions are
                                          # confirmed only by a human via `engram confirm-suggestion`
 
@@ -422,7 +434,7 @@ Data is stored in `~/.engram/memory.db` by default.
 └──────────────────────────┬──────────────────────────────────┘
                            │ JSON-RPC
 ┌──────────────────────────▼──────────────────────────────────┐
-│                      MCP Server (25 tools)                   │
+│                      MCP Server (26 tools)                   │
 ├─────────────────────────────────────────────────────────────┤
 │                   MemoryToolProvider trait                    │
 ├─────────────┬─────────────────┬─────────────────────────────┤
@@ -483,10 +495,13 @@ engram eval --json                                # machine-readable
 engram tune --project myproj --days 30            # evidence-backed ±0.1 proposals
 engram tune --project myproj --apply
 
-# Distill a session transcript into a memory (Claude Code or Codex CLI JSONL;
-# wire to a Stop/SessionEnd hook)
+# Distill a session transcript into a memory (Claude Code, Codex CLI, or
+# Gemini CLI JSONL; wire to a Stop/SessionEnd hook)
+# NOTE: --transcript takes a SINGLE file path — no shell globs (quoted globs
+# are treated literally and unquoted ones break the arg parsing). The hook
+# wiring (`engram install-hooks`) resolves the transcript path automatically.
 engram session-import --project myproj --transcript ~/.claude/projects/.../session.jsonl --dry-run
-engram session-import --project myproj --transcript ~/.codex/sessions/.../rollout-*.jsonl --dry-run
+engram session-import --project myproj --transcript ~/.codex/sessions/.../rollout-2026-11-01.jsonl --dry-run
 
 # One-shot health pass: dedup + FTS repair + query-log prune + staleness
 # report + orphan-entity preview + knowledge gaps (frequent zero-hit queries)
@@ -588,6 +603,9 @@ Re-running is idempotent — commits already stored as episodic memories are ski
 - [x] Decision supersede chains (`create_decision supersedes=…`)
 - [x] Write-time exact-duplicate guard
 - [x] Codex CLI transcript import (automatic memory capture beyond Claude Code)
+- [x] Gemini CLI capture (transcript import + `install-hooks --client gemini` hook/MCP presets)
+- [x] Distill quality loop (`engram.distill` prompt + `distill_backlog` prioritized worklist)
+- [x] Cross-type timeline (per-day counts for all four memory types, `memory_type`/`until` filters)
 - [ ] Multi-agent memory sharing (auth/scoping design first)
 
 ---

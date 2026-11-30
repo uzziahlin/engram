@@ -1368,11 +1368,30 @@ pub fn confirm_suggestion(args: &[String]) -> Result<()> {
     let config = load_config()?;
     let repo = open_repo(&config)?;
     match repo.confirm_suggestion(&id, &project_id, now_ts())? {
-        Some(proc_id) => print_json(&serde_json::json!({
-            "id": id,
-            "status": "confirmed",
-            "procedural_id": proc_id,
-        })),
+        Some(proc_id) => {
+            // Semantic parity with the MCP confirm path (server.rs): the
+            // promoted procedural memory used to be invisible to vector
+            // search until a manual `engram reindex`. No-op when the
+            // embedder is absent; compiled out without the feature.
+            #[cfg(feature = "semantic")]
+            {
+                let embedding = crate::mcp::embedding_service::EmbeddingService::new(&config);
+                if let Some(proc_mem) = repo.get_procedural(&proc_id, &project_id)? {
+                    embedding.index(
+                        &repo,
+                        "procedural",
+                        &proc_mem.id,
+                        &proc_mem.project_id,
+                        &proc_mem.embedding_text(),
+                    );
+                }
+            }
+            print_json(&serde_json::json!({
+                "id": id,
+                "status": "confirmed",
+                "procedural_id": proc_id,
+            }));
+        }
         None => anyhow::bail!("no pending suggestion '{id}' in project '{project_id}'"),
     }
     Ok(())
@@ -1511,7 +1530,10 @@ pub fn export(args: &[String]) -> Result<()> {
 
 /// `engram import --file <export.json>` — load memories from an `engram
 /// export` dump. Idempotent by id: memories that already exist (same id AND
-/// project) are skipped, so re-importing is safe.
+/// project) are skipped, so re-importing is safe. Content-level duplicates
+/// (a byte-identical ACTIVE row under a different id, with
+/// `[retrieval] write_dedup` on) are reported as `duplicates` — the same
+/// write semantics as the provider's create tools.
 pub fn import(args: &[String]) -> Result<()> {
     let file = require_str(args, "file")?;
     let config = load_config()?;
@@ -1527,6 +1549,7 @@ pub fn import(args: &[String]) -> Result<()> {
 
     let mut created = 0usize;
     let mut skipped = 0usize;
+    let mut duplicates = 0usize;
 
     // Embedding parity with the provider's create path: imported memories
     // were invisible to semantic search until a manual `engram reindex`.
@@ -1535,7 +1558,7 @@ pub fn import(args: &[String]) -> Result<()> {
     let embedding = crate::mcp::embedding_service::EmbeddingService::new(&config);
 
     macro_rules! import_kind {
-        ($key:literal, $kind:literal, $get:ident, $create:ident, $ty:ty) => {{
+        ($key:literal, $kind:literal, $get:ident, $create:ident, $create_dedup:ident, $ty:ty) => {{
             if let Some(items) = payload.get($key).and_then(|v| v.as_array()) {
                 for item in items {
                     let mem: $ty = serde_json::from_value(item.clone())
@@ -1543,6 +1566,24 @@ pub fn import(args: &[String]) -> Result<()> {
                     if repo.$get(&mem.id, &mem.project_id)?.is_some() {
                         skipped += 1;
                     } else {
+                        // Same write path as the provider's create tools
+                        // (see DefaultMemoryProvider::create_episodic): with
+                        // [retrieval] write_dedup on, a byte-identical ACTIVE
+                        // row under a different id is answered as a duplicate
+                        // instead of double-written; with it off, rows carry
+                        // no content hash and are written unconditionally.
+                        let duplicate = if config.retrieval.write_dedup {
+                            repo.$create_dedup(&mem)?
+                        } else {
+                            repo.$create(&mem)?;
+                            None
+                        };
+                        if duplicate.is_some() {
+                            duplicates += 1;
+                            continue;
+                        }
+                        // Index AFTER the row exists — indexing first could
+                        // leave an orphan vector when the create fails.
                         #[cfg(feature = "semantic")]
                         embedding.index(
                             &repo,
@@ -1551,7 +1592,6 @@ pub fn import(args: &[String]) -> Result<()> {
                             &mem.project_id,
                             &mem.embedding_text(),
                         );
-                        repo.$create(&mem)?;
                         created += 1;
                     }
                 }
@@ -1563,6 +1603,7 @@ pub fn import(args: &[String]) -> Result<()> {
         "episodic",
         get_episodic,
         create_episodic,
+        create_episodic_dedup,
         crate::models::EpisodicMemory
     );
     import_kind!(
@@ -1570,6 +1611,7 @@ pub fn import(args: &[String]) -> Result<()> {
         "decision",
         get_decision,
         create_decision,
+        create_decision_dedup,
         crate::models::DecisionMemory
     );
     import_kind!(
@@ -1577,6 +1619,7 @@ pub fn import(args: &[String]) -> Result<()> {
         "failure",
         get_failure,
         create_failure,
+        create_failure_dedup,
         crate::models::FailureMemory
     );
     import_kind!(
@@ -1584,12 +1627,14 @@ pub fn import(args: &[String]) -> Result<()> {
         "procedural",
         get_procedural,
         create_procedural,
+        create_procedural_dedup,
         crate::models::ProceduralMemory
     );
 
     print_json(&serde_json::json!({
         "created": created,
         "skipped_existing": skipped,
+        "duplicates": duplicates,
     }));
     Ok(())
 }
@@ -2571,12 +2616,21 @@ struct SessionDigest {
 fn parse_transcript(text: &str) -> SessionDigest {
     let mut digest = SessionDigest::default();
 
+    // Gemini chat-recording applies late-arriving edits via bookkeeping
+    // lines: a message's `content`/`toolCalls` result may only reach the
+    // transcript in a later `{"$patch": …}`/`{"$set": …}` line. Collect the
+    // per-message updates FIRST (patch lines are appended after the message
+    // lines they touch), then replay them onto each message line before
+    // parsing — otherwise the file-edit evidence in the patch is silently
+    // dropped (patches previously fell through untouched).
+    let patches = collect_gemini_patches(text);
+
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(line) else {
             continue; // malformed line → skip, don't abort the whole import
         };
         // Claude Code marks injected/meta user messages; skip them.
@@ -2601,8 +2655,15 @@ fn parse_transcript(text: &str) -> SessionDigest {
             // "type":"user"|"gemini"|"info","content": …} (no message/payload
             // key). The first metadata line ({sessionId,…,"kind"}) and the
             // bookkeeping lines ({"$set":…}, {"$patch":…}, {"$rewindTo":…})
-            // carry none of these types and fall through untouched.
+            // carry none of these types and fall through untouched — except
+            // that their patch updates are replayed onto the matching
+            // message line first (see collect_gemini_patches).
             if matches!(ty, "user" | "gemini" | "info") {
+                if let Some(id) = v.get("id").and_then(|i| i.as_str()) {
+                    if let Some(update) = patches.get(id) {
+                        apply_gemini_patch(&mut v, update);
+                    }
+                }
                 parse_gemini_line(&v, &mut digest);
             }
             continue;
@@ -2795,6 +2856,96 @@ fn looks_like_file_path(token: &str) -> bool {
             !stem.is_empty() && ext.len() <= 12 && ext.chars().all(|c| c.is_ascii_alphanumeric())
         }
         None => false,
+    }
+}
+
+/// Collect the per-message updates carried by Gemini bookkeeping lines:
+/// `{"$patch": {"updates": [{"id", …content/toolCalls…}]}}` entries keyed by
+/// their message id, plus `{"$set": …}` when its values are objects carrying
+/// an `id` (the flat-metadata form like `{"lastUpdated": …}` has neither and
+/// is skipped). The recording is append-only, so a later update for the same
+/// id replaces an earlier one.
+fn collect_gemini_patches(text: &str) -> std::collections::HashMap<String, serde_json::Value> {
+    let mut map = std::collections::HashMap::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if let Some(updates) = v
+            .get("$patch")
+            .and_then(|p| p.get("updates"))
+            .and_then(|u| u.as_array())
+        {
+            for u in updates {
+                if let Some(id) = u.get("id").and_then(|i| i.as_str()) {
+                    map.insert(id.to_string(), u.clone());
+                }
+            }
+        }
+        if let Some(set) = v.get("$set").and_then(|s| s.as_object()) {
+            for u in set.values() {
+                if let Some(id) = u.get("id").and_then(|i| i.as_str()) {
+                    map.insert(id.to_string(), u.clone());
+                }
+            }
+        }
+    }
+    map
+}
+
+/// Merge a Gemini patch update into a message line before parsing. `content`
+/// fills in only when the line's own content is empty (the patch text may
+/// repeat the visible text — re-collecting it would duplicate the prompt/
+/// conclusion); `toolCalls` merge per call id, so a `result` (or a whole
+/// call) that only arrives in the patch is picked up by the file-extraction
+/// heuristics instead of being lost.
+fn apply_gemini_patch(v: &mut serde_json::Value, update: &serde_json::Value) {
+    let content_empty = v
+        .get("content")
+        .map(|c| content_text(Some(c)).trim().is_empty())
+        .unwrap_or(true);
+    if content_empty {
+        if let Some(c) = update.get("content") {
+            v["content"] = c.clone();
+        }
+    }
+
+    let Some(update_calls) = update.get("toolCalls").and_then(|t| t.as_array()) else {
+        return;
+    };
+    if v.get("toolCalls").and_then(|t| t.as_array()).is_none() {
+        v["toolCalls"] = serde_json::Value::Array(Vec::new());
+    }
+    let Some(calls) = v.get_mut("toolCalls").and_then(|t| t.as_array_mut()) else {
+        return; // non-array toolCalls on the line — leave it alone
+    };
+    for uc in update_calls {
+        let uid = uc.get("id").and_then(|i| i.as_str());
+        let slot = calls
+            .iter_mut()
+            .find(|c| uid.is_some() && c.get("id").and_then(|i| i.as_str()) == uid);
+        match slot {
+            Some(existing) => {
+                // Fill only missing/empty fields — the line's own values win.
+                for key in ["result", "displayName", "description"] {
+                    let missing = existing
+                        .get(key)
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.trim().is_empty())
+                        .unwrap_or(true);
+                    if missing {
+                        if let Some(val) = uc.get(key) {
+                            existing[key] = val.clone();
+                        }
+                    }
+                }
+            }
+            None => calls.push(uc.clone()),
+        }
     }
 }
 
@@ -3623,8 +3774,10 @@ fn parse_transcript_handles_gemini_chat_lines() {
         // User prompt as a parts array (non-text parts contribute nothing).
         r#"{"id":"m2","timestamp":"2026-11-01T00:02:00Z","type":"user","content":[{"text":"then update the "},{"text":"docs"},{"inlineData":{"mimeType":"image/png"}}]}"#,
         "\n",
-        // Assistant conclusion + file-edit tool call (marker in result text).
-        r#"{"id":"m3","timestamp":"2026-11-01T00:03:00Z","type":"gemini","content":[{"text":"Refactored the loader."}],"model":"gemini-2.5-pro","tokens":{"input":10,"output":20},"toolCalls":[{"id":"t1","displayName":"replace","description":"Replaces text in a file","result":"*** Update File: src/config/loader.rs\n@@ -1 +1 @@\n","renderOutputAsMarkdown":true}]}"#,
+        // Assistant conclusion + file-edit tool call whose RESULT is empty —
+        // it only reaches the transcript in the $patch update below (the
+        // recording appends the patch line after the message line).
+        r#"{"id":"m3","timestamp":"2026-11-01T00:03:00Z","type":"gemini","content":[{"text":"Refactored the loader."}],"model":"gemini-2.5-pro","tokens":{"input":10,"output":20},"toolCalls":[{"id":"t1","displayName":"replace","description":"Replaces text in a file","result":"","renderOutputAsMarkdown":true}]}"#,
         "\n",
         // Path-looking token in the tool description (no marker in result).
         r#"{"id":"m4","timestamp":"2026-11-01T00:04:00Z","type":"gemini","content":[{"text":"Wrote the schema."}],"toolCalls":[{"id":"t2","displayName":"write_file","description":"Successfully wrote /src/config/schema.rs","result":"OK"}]}"#,
@@ -3635,10 +3788,19 @@ fn parse_transcript_handles_gemini_chat_lines() {
         // Assistant text starting with an error marker → failure evidence.
         r#"{"id":"m6","timestamp":"2026-11-01T00:06:00Z","type":"gemini","content":"error: missing field `name` at src/config/mod.rs:12"}"#,
         "\n",
-        // Bookkeeping lines: must not pollute the digest.
+        // Empty message line: its content only arrives in the $patch below.
+        r#"{"id":"m7","timestamp":"2026-11-01T00:06:30Z","type":"gemini"}"#,
+        "\n",
+        // Bookkeeping lines: $set metadata must not pollute the digest; the
+        // $patch updates are REPLAYED onto their message lines before
+        // parsing — m3's tool-call result (file-edit marker) and m7's
+        // content exist only here. A patch `content` for a line that
+        // already carries text must NOT duplicate it.
         r#"{"$set":{"lastUpdated":"2026-11-01T00:07:00Z"}}"#,
         "\n",
-        r#"{"$patch":{"updates":[{"id":"m3","content":[{"text":"Refactored the loader."}]}]}}"#,
+        r#"{"$patch":{"updates":[{"id":"m3","content":[{"text":"PATCH-DUPLICATE-TEXT"}],"toolCalls":[{"id":"t1","result":"*** Update File: src/config/loader.rs\n@@ -1 +1 @@\n"}]}]}}"#,
+        "\n",
+        r#"{"$patch":{"updates":[{"id":"m7","content":[{"text":"Deployed the loader refactor."}]}]}}"#,
         "\n",
         r#"{"$rewindTo":"m1"}"#,
         "\n",
@@ -3653,7 +3815,7 @@ fn parse_transcript_handles_gemini_chat_lines() {
         "{:?}",
         d.user_prompts
     );
-    assert_eq!(d.assistant_texts.len(), 3, "{:?}", d.assistant_texts);
+    assert_eq!(d.assistant_texts.len(), 4, "{:?}", d.assistant_texts);
     assert!(d
         .assistant_texts
         .contains(&"Refactored the loader.".to_string()));
@@ -3661,7 +3823,12 @@ fn parse_transcript_handles_gemini_chat_lines() {
     assert!(d
         .assistant_texts
         .contains(&"error: missing field `name` at src/config/mod.rs:12".to_string()));
-    // Marker extraction from the tool result + path token from description.
+    // Replay filled the empty message line's content from the patch.
+    assert!(d
+        .assistant_texts
+        .contains(&"Deployed the loader refactor.".to_string()));
+    // Marker extraction from the PATCHED tool result + path token from
+    // description — the file-edit evidence arrived late and was not lost.
     assert_eq!(
         d.files,
         vec![
@@ -3677,10 +3844,12 @@ fn parse_transcript_handles_gemini_chat_lines() {
         "{:?}",
         d.errors
     );
-    // Info/bookkeeping text must not leak into any digest field.
+    // Info/bookkeeping text must not leak into any digest field, and a patch
+    // content for a line that already carries text must not duplicate it.
     let dump = format!("{d:?}");
     assert!(!dump.contains("Model switched"), "{dump}");
     assert!(!dump.contains("lastUpdated"), "{dump}");
+    assert!(!dump.contains("PATCH-DUPLICATE-TEXT"), "{dump}");
 }
 
 #[test]

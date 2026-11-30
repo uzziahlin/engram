@@ -5,7 +5,7 @@
 #
 # Downloads the prebuilt binary for your platform, installs it to
 # ~/.engram/bin/engram, initializes the database, and auto-configures any
-# detected MCP client (Claude Code, Cursor, Windsurf, Codex CLI).
+# detected MCP client (Claude Code, Cursor, Windsurf, Codex CLI, Gemini CLI).
 #
 # The post-download logic (init + PATH hint + MCP config) is shared with the
 # Makefile via scripts/engram-common.sh. When run via curl|sh that file isn't

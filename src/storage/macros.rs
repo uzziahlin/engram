@@ -407,9 +407,11 @@ macro_rules! impl_memory_crud {
 
         // ─── SEARCH (FTS5 BM25) ─────────────────────────────────
         /// Kind-filtered view over the unified index. The AND→OR fallback is
-        /// decided ONCE over the whole corpus inside `search_unified` — the
-        /// per-type fallback used to re-decide per table, so a query could
-        /// run as AND against one kind and OR against another.
+        /// decided inside `search_unified` for THIS kind's bucket alone
+        /// (v0.9-A per-bucket decisions) — under the earlier unified design
+        /// it was one decision over the whole corpus, which starved the
+        /// other kinds of their OR-only content whenever any kind's AND
+        /// matched.
         pub fn $search_fn(
             &self, query: &str, project_id: &str, limit: usize,
         ) -> Result<Vec<ScoredMemory<$Struct>>> {

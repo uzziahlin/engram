@@ -425,26 +425,19 @@ impl BM25Retriever {
             MemorySource::Procedural => MemoryKind::Procedural,
         };
         // Kind routing: a single source filters inside the index
-        // (`kind:"…"` MATCH column); a strict subset of 2-3 sources cannot
-        // (the filter column takes one value), so it runs unfiltered and
-        // drops foreign kinds after decode, over-fetching ×4 to compensate.
-        let all = sources.len() == MemorySource::all().len();
+        // (`kind:"…"` MATCH column); a multi-source request — subset or all
+        // — searches every kind as an INDEPENDENT per-kind bucket inside
+        // `search_unified` (each with its own AND→OR fallback and its own
+        // LIMIT), then unrequested kinds are dropped below. The old subset
+        // path (one unfiltered MATCH + ×4 over-fetch capped at `.min(400)`
+        // + postfilter before the fallback decision) is gone with the
+        // v0.9-A per-bucket search.
         let kind_filter = match sources {
             [only] => Some(to_kind(only)),
             _ => None,
         };
-        let subset_postfilter = !all && kind_filter.is_none();
 
-        let hits = repo.search_unified(
-            query,
-            project_id,
-            kind_filter,
-            if subset_postfilter {
-                (limit * 4).min(400)
-            } else {
-                limit
-            },
-        )?;
+        let hits = repo.search_unified(query, project_id, kind_filter, limit)?;
 
         let mut groups: Vec<(Vec<ScoredRaw>, MemoryKind)> = Vec::new();
         if !hits.episodic.is_empty() {
@@ -459,7 +452,9 @@ impl BM25Retriever {
         if !hits.procedures.is_empty() {
             groups.push((raw_group(hits.procedures), MemoryKind::Procedural));
         }
-        if subset_postfilter {
+        // search_unified returns all four buckets for a multi-source
+        // request; keep only the kinds the caller asked for.
+        if kind_filter.is_none() {
             let allowed: Vec<MemoryKind> = sources.iter().map(to_kind).collect();
             groups.retain(|(_, kind)| allowed.contains(kind));
         }
@@ -870,6 +865,197 @@ mod tests {
             BM25Retriever::fetch_by_ids(&repo, &[("episodic".to_string(), "wx1".to_string())], "*")
                 .unwrap();
         assert!(r.is_empty(), "archived memory must not resurface");
+    }
+
+    /// Round-7 P1-3 regression (v0.9-A per-bucket decisions): the AND→OR
+    /// fallback must be judged PER KIND, not once over the whole corpus.
+    /// Here "rust memory" AND-matches only the episodic row; the procedural
+    /// and failure rows match ONLY the OR arm ("rust"). Under the pre-v0.9-A
+    /// whole-corpus decision the non-empty episodic AND result suppressed
+    /// their OR-only content entirely; per-bucket, those kinds fall back on
+    /// their own and stay visible.
+    #[test]
+    fn or_only_hits_in_other_kinds_stay_visible_when_and_hits_one_kind() {
+        let repo = MemoryRepository::new_in_memory().unwrap();
+        repo.initialize_schema().unwrap();
+        let mk_ep = |id: &str, text: &str| EpisodicMemory {
+            id: id.into(),
+            project_id: "p".into(),
+            session_id: "s".into(),
+            summary: text.into(),
+            content: text.into(),
+            files_touched: vec![],
+            related_commits: vec![],
+            importance: 0.5,
+            tags: vec![],
+            created_at: 1,
+            updated_at: 1,
+        };
+        let mut pr = procedural();
+        pr.workflow_name = "rust indexed workflow".into();
+        let mut fa = failure(3);
+        fa.incident = "rust crash".into();
+        repo.create_episodic(&mk_ep("e-and", "rust memory regression"))
+            .unwrap();
+        repo.create_procedural(&pr).unwrap();
+        repo.create_failure(&fa).unwrap();
+
+        // AND hits the episodic bucket; procedural/failure must still get
+        // their own OR pass and surface their OR-only rows.
+        let r = BM25Retriever::search_all(&repo, "rust memory", "p", 10).unwrap();
+        let ids: std::collections::HashSet<&str> = r.iter().map(|x| x.id.as_str()).collect();
+        assert!(ids.contains("e-and"), "AND hit must be returned");
+        assert!(
+            ids.contains("pr1"),
+            "procedural OR-only hit must stay visible (got {ids:?})"
+        );
+        assert!(
+            ids.contains("f1"),
+            "failure OR-only hit must stay visible (got {ids:?})"
+        );
+
+        // Same request restricted to a SUBSET of kinds: bucket decisions
+        // still apply per kind, and unrequested kinds stay excluded.
+        let r = BM25Retriever::search_by_types(
+            &repo,
+            "rust memory",
+            "p",
+            &[MemorySource::Failure, MemorySource::Episodic],
+            10,
+        )
+        .unwrap();
+        let ids: std::collections::HashSet<&str> = r.iter().map(|x| x.id.as_str()).collect();
+        assert!(ids.contains("e-and") && ids.contains("f1"));
+        assert!(
+            !ids.contains("pr1"),
+            "unrequested kind must stay filtered out"
+        );
+    }
+
+    /// Round-7 P1-4 regression (v0.9-A per-bucket LIMIT): every kind's
+    /// bucket gets its own `LIMIT = limit` window inside `search_unified` —
+    /// a skewed corpus can no longer squeeze a kind out of the candidate
+    /// pool. (The final caller-facing `limit` truncation in
+    /// `search_by_types` is unchanged — this pins the POOL, not the output.)
+    #[test]
+    fn per_kind_limit_keeps_each_kind_windowed_independently() {
+        let repo = MemoryRepository::new_in_memory().unwrap();
+        repo.initialize_schema().unwrap();
+        let mk_ep = |id: &str, text: &str| EpisodicMemory {
+            id: id.into(),
+            project_id: "p".into(),
+            session_id: "s".into(),
+            summary: text.into(),
+            content: text.into(),
+            files_touched: vec![],
+            related_commits: vec![],
+            importance: 0.5,
+            tags: vec![],
+            created_at: 1,
+            updated_at: 1,
+        };
+        for i in 0..3 {
+            repo.create_episodic(&mk_ep(&format!("e{i}"), "alpha swell"))
+                .unwrap();
+            let mut pr = procedural();
+            pr.id = format!("pr{i}");
+            pr.workflow_name = format!("alpha workflow {i}");
+            repo.create_procedural(&pr).unwrap();
+        }
+        // limit 2 with 3 matches per kind: each bucket fills its own window.
+        let hits = repo.search_unified("alpha", "p", None, 2).unwrap();
+        assert_eq!(hits.episodic.len(), 2);
+        assert_eq!(
+            hits.procedures.len(),
+            2,
+            "procedural bucket must keep its own LIMIT window even though episodic also matches"
+        );
+        // Single-kind path unchanged: the kind-filtered bucket behaves the same.
+        let single = repo
+            .search_unified("alpha", "p", Some(MemoryKind::Procedural), 2)
+            .unwrap();
+        assert_eq!(single.procedures.len(), 2);
+    }
+
+    /// Round-7 P1-4 regression (v0.9-A): a subset request must not starve
+    /// just because a FOREIGN kind dominates the global raw ranking. The
+    /// pre-v0.9-A subset path ran ONE unfiltered MATCH with LIMIT =
+    /// limit×4 (capped at 400) and postfiltered the unrequested kinds AFTER
+    /// that cut — here 45 short decisions fill the whole pool and the
+    /// requested episodic/failure rows (same term, longer documents, lower
+    /// raw) came back EMPTY. Per-bucket search gives every requested kind
+    /// its own window, so they surface.
+    #[test]
+    fn subset_pool_is_not_starved_by_foreign_kind_raw_dominance() {
+        let repo = MemoryRepository::new_in_memory().unwrap();
+        repo.initialize_schema().unwrap();
+        for i in 0..45 {
+            repo.create_decision(&DecisionMemory {
+                id: format!("filler-de-{i}"),
+                project_id: "p".into(),
+                title: format!("omega {i}"),
+                context: format!("omega {i}"),
+                rationale: "r".into(),
+                tradeoffs: "t".into(),
+                related_files: vec![],
+                tags: vec![],
+                importance: 0.5,
+                superseded_by: None,
+                created_at: 1,
+                updated_at: 1,
+            })
+            .unwrap();
+        }
+        let long_ep = |id: &str| EpisodicMemory {
+            id: id.into(),
+            project_id: "p".into(),
+            session_id: "s".into(),
+            summary: format!("omega {id}"),
+            content: "omega appears inside a long document body full of filler words, \
+                      whose length normalization deliberately dilutes its raw bm25 \
+                      score below every short decision document above"
+                .repeat(3),
+            files_touched: vec![],
+            related_commits: vec![],
+            importance: 0.5,
+            tags: vec![],
+            created_at: 1,
+            updated_at: 1,
+        };
+        repo.create_episodic(&long_ep("e-target")).unwrap();
+        repo.create_failure(&FailureMemory {
+            id: "f-target".into(),
+            project_id: "p".into(),
+            incident: "omega incident".into(),
+            root_cause: "omega root cause described at length with filler padding words \
+                         to keep this document long and its raw score low"
+                .repeat(2),
+            fix: "omega fix".into(),
+            prevention: "omega prevention".into(),
+            severity: 3,
+            tags: vec![],
+            created_at: 1,
+            updated_at: 1,
+        })
+        .unwrap();
+
+        let r = BM25Retriever::search_by_types(
+            &repo,
+            "omega",
+            "p",
+            &[MemorySource::Failure, MemorySource::Episodic],
+            10,
+        )
+        .unwrap();
+        let ids: std::collections::HashSet<&str> = r.iter().map(|x| x.id.as_str()).collect();
+        assert!(
+            ids.contains("e-target") && ids.contains("f-target"),
+            "requested kinds must surface even when a foreign kind dominates raw ranking (got {ids:?})"
+        );
+        assert!(
+            r.iter().all(|x| x.memory_type != "decision"),
+            "unrequested kind must stay filtered out"
+        );
     }
 
     #[test]

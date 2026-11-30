@@ -4,7 +4,9 @@
 
 set -euo pipefail
 
-ENGRAM="target/release/engram"
+# Binary under test: the release build by default (cargo build --release);
+# override with ENGRAM_BIN=<path> for custom CARGO_TARGET_DIR layouts.
+ENGRAM="${ENGRAM_BIN:-target/release/engram}"
 DB_PATH="$HOME/.engram/memory.db"
 # Repo root for ingest_commits tests — derived, not hardcoded, so the suite is portable.
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
@@ -188,16 +190,21 @@ subsection "1.2 tools/list 工具列表"
 REQ_LIST='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 RESP=$(mcp_call "$REQ_LIST")
 TOOL_COUNT=$(echo "$RESP" | jq '.result.tools | length')
-# 工具集: 12 基础(含 query_stats、get_memory) + 1 collect_sources + 6 lifecycle + 4 reflection = 23
-if [ "$TOOL_COUNT" = "23" ]; then
-    assert_pass "1.2a 返回 23 个工具"
+# 期望工具清单（与 src/mcp/server.rs list_tools 对齐；新增工具时同步此数组）。
+# 计数断言是动态的（实际 len vs 清单长度）——历史上写死的总数三次漂移
+# (18→22→23 vs 实际 26)，改为失败时打印 期望/实际 清单，按 diff 修数组即可。
+EXPECTED_TOOLS=(search_memory get_memory related_files timeline recent_failures architectural_decisions query_stats session_brief mark_relevance distill_backlog create_episodic create_decision create_failure create_procedural ingest_commits collect_sources forget_memory restore_memory update_memory forget_batch list_archived consolidate_memories reflect list_suggestions confirm_suggestion reject_suggestion)
+ACTUAL_TOOLS=$(echo "$RESP" | jq -r '.result.tools[].name')
+if [ "$TOOL_COUNT" = "${#EXPECTED_TOOLS[@]}" ]; then
+    assert_pass "1.2a 返回 ${#EXPECTED_TOOLS[@]} 个工具 (动态计数)"
 else
-    assert_fail "1.2a 返回 23 个工具 (actual=$TOOL_COUNT)"
+    assert_fail "1.2a 工具数不符 (expected=${#EXPECTED_TOOLS[@]} actual=$TOOL_COUNT)"
+    echo "    期望清单: ${EXPECTED_TOOLS[*]}"
+    echo "    实际清单: $(echo "$ACTUAL_TOOLS" | tr '\n' ' ')"
 fi
 
-# 验证所有工具名称（delete_xxx 已替换为 forget_memory/restore_memory 等生命周期工具）
-EXPECTED_TOOLS=(search_memory get_memory related_files timeline recent_failures architectural_decisions query_stats create_episodic create_decision create_failure create_procedural ingest_commits collect_sources forget_memory restore_memory update_memory forget_batch list_archived consolidate_memories reflect list_suggestions confirm_suggestion reject_suggestion)
-ACTUAL_TOOLS=$(echo "$RESP" | jq -r '.result.tools[].name')
+# 正向：清单中每个工具都出现在响应里；反向：响应中多出清单外的工具
+# （新增工具漏更新 EXPECTED_TOOLS 时暴露，而不是靠总数不等间接报警）。
 for t in "${EXPECTED_TOOLS[@]}"; do
     if echo "$ACTUAL_TOOLS" | grep -qxF "$t"; then
         assert_pass "1.2b 工具存在: $t"
@@ -205,6 +212,12 @@ for t in "${EXPECTED_TOOLS[@]}"; do
         assert_fail "1.2b 工具缺失: $t"
     fi
 done
+EXTRA_TOOLS=$(comm -13 <(printf '%s\n' "${EXPECTED_TOOLS[@]}" | sort) <(echo "$ACTUAL_TOOLS" | sort))
+if [ -n "$EXTRA_TOOLS" ]; then
+    assert_fail "1.2b-2 清单外多出的工具（更新 EXPECTED_TOOLS）: $EXTRA_TOOLS"
+else
+    assert_pass "1.2b-2 无清单外多余工具"
+fi
 
 # 验证每个工具的 inputSchema.required 包含 project_id
 # 注意: MCP 响应字段为 inputSchema（驼峰），不是 input_schema
@@ -236,9 +249,10 @@ assert_contains "1.5b error.message contains 'missing field'" "$RESP" ".error.me
 
 subsection "1.6 未知工具"
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nonexistent_tool","arguments":{}}}')
-# Unknown tool returns -32601 (Method not found) not -32603
-assert_eq       "1.6a error.code == -32601"    "$RESP" ".error.code" "-32601"
-assert_contains "1.6b error.message contains 'Unknown tool'" "$RESP" ".error.message" "Unknown tool"
+# Unknown tools fail INPUT deserialization (dispatch_tool) → -32602 Invalid
+# params with a hint to tools/list; -32601 stays reserved for unknown methods.
+assert_eq       "1.6a error.code == -32602"    "$RESP" ".error.code" "-32602"
+assert_contains "1.6b error.message contains 'unknown tool'" "$RESP" ".error.message" "unknown tool"
 
 subsection "1.7 Notification 静默跳过"
 # Send a notification (no id) — expect no output
@@ -296,11 +310,13 @@ assert_num_eq   "2.3A-b severity == 4"      "$TEXT" ".severity"  "4"
 
 # 用例 B - severity 下界校验 (0)
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"create_failure","arguments":{"project_id":"test-project","incident":"test","root_cause":"test","fix":"test","prevention":"test","severity":0}}}')
-assert_contains "2.3B severity=0 被拒绝" "$RESP" ".error.message" "severity must be between 1 and 5"
+# Tool business errors come back as result.isError=true + "error: …" text
+# (MCP spec) — not a JSON-RPC protocol error.
+assert_contains "2.3B severity=0 被拒绝" "$RESP" ".result.content[0].text" "severity must be between 1 and 5"
 
 # 用例 C - severity 上界校验 (6)
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"create_failure","arguments":{"project_id":"test-project","incident":"test","root_cause":"test","fix":"test","prevention":"test","severity":6}}}')
-assert_contains "2.3C severity=6 被拒绝" "$RESP" ".error.message" "severity must be between 1 and 5"
+assert_contains "2.3C severity=6 被拒绝" "$RESP" ".result.content[0].text" "severity must be between 1 and 5"
 
 # 用例 D - severity 边界值 1 和 5
 RESP1=$(mcp_call '{"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"create_failure","arguments":{"project_id":"test-project","incident":"boundary 1","root_cause":"test","fix":"test","prevention":"test","severity":1}}}')
@@ -341,7 +357,8 @@ assert_not_empty "2.5A-b memories 数组非空" "$TEXT" ".memories"
 
 # 用例 B - 不存在的路径
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":24,"method":"tools/call","params":{"name":"ingest_commits","arguments":{"project_id":"test-project","repo_path":"/nonexistent/path","count":5}}}')
-if echo "$RESP" | jq -e '.error' > /dev/null 2>&1; then
+# Business failure → result.isError=true + "error: …" text (see 2.3B note)
+if extract_text "$RESP" | grep -qF "error:"; then
     assert_pass "2.5B 不存在的路径返回错误"
 else
     assert_fail "2.5B 不存在的路径应返回错误"
@@ -460,15 +477,17 @@ else
 fi
 
 subsection "3.2 related_files"
+# 响应形状（v0.7+）：{file, found, memories[], related_entities[], detail} —
+# memories[] 是触碰该文件的活跃记忆（memory_type + id + summary + relation），
+# relation 即图谱关系类型（episodic→Touches, decision→References）。
 
 # 用例 A - 存在的文件
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"related_files","arguments":{"project_id":"integration-test","file":"src/auth/token.rs"}}}')
 TEXT=$(extract_text "$RESP")
-assert_not_empty "3.2A-a entity id 非空" "$TEXT" ".entities[0].id"
-assert_eq "3.2A-b entity type == File" "$TEXT" ".entities[0].type" '"File"'
+assert_num_eq "3.2A-a found == true" "$TEXT" ".found" "true"
+assert_not_empty "3.2A-b 触碰记忆列表非空" "$TEXT" ".memories"
 
-# Check for Touches relation
-REL_TYPES=$(echo "$TEXT" | jq -r '.entities[0].relations[].type' 2>/dev/null || true)
+REL_TYPES=$(echo "$TEXT" | jq -r '.memories[].relation' 2>/dev/null || true)
 if echo "$REL_TYPES" | grep -qF "Touches"; then
     assert_pass "3.2A-c relations 包含 Touches"
 else
@@ -478,12 +497,12 @@ fi
 # 用例 B - 不存在的文件
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":52,"method":"tools/call","params":{"name":"related_files","arguments":{"project_id":"integration-test","file":"nonexistent/file.rs"}}}')
 TEXT=$(extract_text "$RESP")
-assert_eq "3.2B 不存在文件 id 为空" "$TEXT" ".entities[0].id" '""'
+assert_num_eq "3.2B 不存在文件 found == false" "$TEXT" ".found" "false"
 
 # 用例 C - decision 关联文件 (References)
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":53,"method":"tools/call","params":{"name":"related_files","arguments":{"project_id":"integration-test","file":"src/storage/repository.rs"}}}')
 TEXT=$(extract_text "$RESP")
-REL_TYPES=$(echo "$TEXT" | jq -r '.entities[0].relations[].type' 2>/dev/null || true)
+REL_TYPES=$(echo "$TEXT" | jq -r '.memories[].relation' 2>/dev/null || true)
 if echo "$REL_TYPES" | grep -qF "References"; then
     assert_pass "3.2C relations 包含 References"
 else
@@ -651,10 +670,10 @@ assert_eq "5.2-a 创建含 files_touched 成功" "$TEXT" ".status" '"created"'
 
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":85,"method":"tools/call","params":{"name":"related_files","arguments":{"project_id":"e2e-test","file":"src/graph_test.rs"}}}')
 TEXT=$(extract_text "$RESP")
-assert_not_empty "5.2-b 实体 id 存在" "$TEXT" ".entities[0].id"
-assert_eq "5.2-c 实体类型为 File" "$TEXT" ".entities[0].type" '"File"'
+assert_num_eq "5.2-b found == true" "$TEXT" ".found" "true"
+assert_not_empty "5.2-c 触碰记忆列表非空" "$TEXT" ".memories"
 
-REL_TYPES=$(echo "$TEXT" | jq -r '.entities[0].relations[].type' 2>/dev/null || true)
+REL_TYPES=$(echo "$TEXT" | jq -r '.memories[].relation' 2>/dev/null || true)
 if echo "$REL_TYPES" | grep -qF "Touches"; then
     assert_pass "5.2-d 关系类型为 Touches"
 else
@@ -723,16 +742,21 @@ section "6. 边界条件与健壮性测试"
 subsection "6.1 空字符串处理"
 # search_memory query=""
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"search_memory","arguments":{"project_id":"test","query":""}}}')
-# Empty query may cause FTS5 error or return empty - just check it doesn't crash
-if echo "$RESP" | jq -e '.error' > /dev/null 2>&1; then
+# Empty query now answers as an isError tool result ("query must be a
+# non-empty string", unified-FTS validation) — the old branch assumed the
+# fallback text was JSON and jq died under set -e. Any of the three shapes
+# (isError text / JSON-RPC error / empty result) means "no crash".
+if extract_text "$RESP" | grep -qF "query must be a non-empty string"; then
+    assert_pass "6.1a search query='' 返回 isError 提示 (不崩溃)"
+elif echo "$RESP" | jq -e '.error' > /dev/null 2>&1; then
     assert_pass "6.1a search query='' 返回错误 (不崩溃)"
 else
     TEXT=$(extract_text "$RESP")
-    TOTAL=$(echo "$TEXT" | jq -r '.total')
+    TOTAL=$(echo "$TEXT" | jq -r '.total // 0')
     if [ "$TOTAL" = "0" ]; then
         assert_pass "6.1a search query='' 返回空结果 (不崩溃)"
     else
-        assert_fail "6.1a search query='' 未预期行为"
+        assert_fail "6.1a search query='' 未预期行为 (total=$TOTAL)"
     fi
 fi
 
