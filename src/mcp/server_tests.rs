@@ -654,6 +654,215 @@ fn test_reflection_reflect_list_confirm_closed_loop() {
     assert_eq!(after["count"], 0);
 }
 
+/// The `agent_confirm = false` gate reserves confirmation for the CLI
+/// ("awaiting human confirmation" made enforceable). The MCP confirm tool
+/// must refuse — and the suggestion must STAY pending for the human path.
+#[test]
+fn test_confirm_suggestion_respects_agent_confirm_gate() {
+    let repo = MemoryRepository::new_in_memory().unwrap();
+    repo.initialize_schema().unwrap();
+    let mut config = Config::default();
+    config.reflection.agent_confirm = false;
+    let provider = DefaultMemoryProvider::new(repo, config);
+    let project = "test-project";
+
+    for i in 0..3 {
+        provider
+            .create_failure(CreateFailureInput {
+                project_id: project.into(),
+                incident: format!("token expired (occurrence {i})"),
+                root_cause: "clock skew".into(),
+                fix: "tolerance window".into(),
+                prevention: "monitor clock sync".into(),
+                severity: 3,
+                tags: vec!["auth".into()],
+            })
+            .unwrap();
+    }
+    provider
+        .reflect(ReflectInput {
+            project_id: project.into(),
+            apply: true,
+            min_occurrences: None,
+        })
+        .unwrap();
+    let pending = provider
+        .list_suggestions(ListSuggestionsInput {
+            project_id: project.into(),
+        })
+        .unwrap();
+    let id = pending["suggestions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // The gate bails before touching the repository.
+    let err = provider
+        .confirm_suggestion(SuggestionIdInput {
+            project_id: project.into(),
+            id,
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("agent_confirm"),
+        "gate error must name the config knob, got: {err}"
+    );
+
+    // Still pending (a gate rejection must not consume the suggestion), and
+    // nothing was promoted into procedural_memories.
+    let after = provider
+        .list_suggestions(ListSuggestionsInput {
+            project_id: project.into(),
+        })
+        .unwrap();
+    assert_eq!(after["count"], 1);
+    let search = provider
+        .search_memory(SearchMemoryInput {
+            project_id: project.into(),
+            query: "auth".into(),
+            memory_type: Some("procedural".into()),
+            limit: Some(10),
+            before: None,
+            tags: vec![],
+        })
+        .unwrap();
+    assert_eq!(search["results"].as_array().unwrap().len(), 0);
+}
+
+/// One recorded embed() call: (embedded text, returned vector).
+#[cfg(feature = "semantic")]
+type EmbedCall = (String, Vec<f32>);
+
+/// Recording stub embedder: deterministic 4-dim vectors (text length first)
+/// plus a log of every embed() call, so tests can assert the confirm→index
+/// path actually fired and with WHICH text. The `StubEmbedder` in
+/// embedding_service.rs is private to that module's tests, and it has no
+/// observation hook — hence this small test-local embedder.
+#[cfg(feature = "semantic")]
+struct RecordingEmbedder {
+    calls: std::sync::Arc<std::sync::Mutex<Vec<EmbedCall>>>,
+}
+
+#[cfg(feature = "semantic")]
+impl crate::retrieval::embedding::EmbeddingProvider for RecordingEmbedder {
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        let vectors: Vec<Vec<f32>> = texts
+            .iter()
+            .map(|t| vec![t.len() as f32, 1.0, 0.0, 0.0])
+            .collect();
+        let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+        for (text, vec) in texts.iter().zip(&vectors) {
+            calls.push(((*text).to_string(), vec.clone()));
+        }
+        Ok(vectors)
+    }
+    fn dim(&self) -> usize {
+        4
+    }
+    fn model_id(&self) -> &str {
+        "stub-model"
+    }
+}
+
+/// Confirming a suggestion must index the promoted procedural for vector
+/// search immediately (v0.9.0 parity with the CLI confirm path — no waiting
+/// for a manual `engram reindex`). Observed end to end: one NEW embed call
+/// carrying the promoted memory's `embedding_text`, and the resulting vector
+/// persisted in memory_embeddings under the embedder's model id.
+#[cfg(feature = "semantic")]
+#[test]
+fn test_confirm_suggestion_indexes_promoted_procedural() {
+    let repo = MemoryRepository::new_in_memory().unwrap();
+    repo.initialize_schema().unwrap();
+    let mut provider = DefaultMemoryProvider::new(repo, Config::default());
+    // Test seam: swap the embedding service for a recording stub (this test
+    // module is a child of server.rs, so the private field is reachable).
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    provider.embedding = EmbeddingService::with_embedder(Box::new(RecordingEmbedder {
+        calls: std::sync::Arc::clone(&calls),
+    }));
+    let project = "test-project";
+
+    for i in 0..3 {
+        provider
+            .create_failure(CreateFailureInput {
+                project_id: project.into(),
+                incident: format!("token expired (occurrence {i})"),
+                root_cause: "clock skew".into(),
+                fix: "tolerance window".into(),
+                prevention: "monitor clock sync".into(),
+                severity: 3,
+                tags: vec!["auth".into()],
+            })
+            .unwrap();
+    }
+    provider
+        .reflect(ReflectInput {
+            project_id: project.into(),
+            apply: true,
+            min_occurrences: None,
+        })
+        .unwrap();
+    let pending = provider
+        .list_suggestions(ListSuggestionsInput {
+            project_id: project.into(),
+        })
+        .unwrap();
+    let id = pending["suggestions"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Baseline: the create path also indexes eagerly, so the assertion below
+    // counts the embed calls confirm_suggestion adds on top.
+    let embeds_before = calls.lock().unwrap_or_else(|e| e.into_inner()).len();
+
+    let confirmed = provider
+        .confirm_suggestion(SuggestionIdInput {
+            project_id: project.into(),
+            id,
+        })
+        .unwrap();
+    assert_eq!(confirmed["status"], "confirmed");
+    let proc_id = confirmed["procedural_id"].as_str().unwrap().to_string();
+
+    // Exactly one NEW embed call, carrying the promoted memory's embedding
+    // text (fetched through the same repo call the confirm path itself uses).
+    let calls = calls.lock().unwrap_or_else(|e| e.into_inner());
+    let proc = provider
+        .repo_for_test()
+        .get_procedural(&proc_id, project)
+        .unwrap()
+        .expect("promoted procedural exists");
+    assert_eq!(
+        calls.len(),
+        embeds_before + 1,
+        "confirm must trigger exactly one embed for the promoted procedural"
+    );
+    assert_eq!(calls[calls.len() - 1].0, proc.embedding_text());
+
+    // The returned vector was persisted for the promoted procedural under
+    // the embedder's model id — i.e. visible to vector search right away.
+    // (The eager create-path embeddings for the failures are also present;
+    // the assertion targets the procedural row specifically.)
+    let stored = provider
+        .repo_for_test()
+        .load_active_embeddings(project, "stub-model")
+        .unwrap();
+    let procedural_rows: Vec<_> = stored
+        .iter()
+        .filter(|(_, ty, _)| ty == "procedural")
+        .collect();
+    assert_eq!(procedural_rows.len(), 1, "only the promoted procedural");
+    assert_eq!(procedural_rows[0].0, proc_id);
+    for (expected, got) in calls[calls.len() - 1].1.iter().zip(&procedural_rows[0].2) {
+        assert!(
+            (expected - got).abs() < 1e-6,
+            "stored vector must match the embedder's output: {expected} vs {got}"
+        );
+    }
+}
+
 #[test]
 fn test_reflection_reject_drops_pending() {
     let provider = make_provider();

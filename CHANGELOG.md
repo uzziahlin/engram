@@ -5,6 +5,15 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-02
+
+### Added
+- **MCP `confirm_suggestion` test coverage closed the two real gaps**: (1) the `reflection.agent_confirm = false` gate branch — confirm must refuse with an `agent_confirm` error, leave the suggestion pending (unconsumed), and promote nothing; (2) the v0.9.0 CLI-parity index path — with an embedder attached, a successful confirm triggers exactly one new embed call whose text is the promoted procedural's `embedding_text()`, and the vector is persisted under the embedder's model (`load_active_embeddings` gains exactly one procedural row). Asserted against a test-local `RecordingEmbedder` (the built-in stub is private and has no observation hooks); the index case is `#[cfg(feature = "semantic")]` and runs in the CI test-features job.
+
+### Fixed
+- **`aggregate_quality_baseline` comment contradiction**: the eval baseline claimed "never a silent drift" while its date still said 2026-10 — re-measured on the v0.9.0 per-bucket `search_unified` path (2026-12-02): identical numbers (MRR 1.000 / NDCG 0.9979 / hit@3 100%, cross-type-migration NDCG 0.950), comment now records the re-measurement.
+- **CI clippy job now runs `--locked`** like every other job (check/test/build/release) — the whole pipeline is lock-consistent.
+
 ## [0.9.0] - 2026-12-01
 
 ### Changed

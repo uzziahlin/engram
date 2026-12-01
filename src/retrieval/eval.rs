@@ -939,11 +939,13 @@ mod tests {
 
     #[test]
     fn aggregate_quality_baseline() {
-        // Regression baseline for the CURRENT pipeline. Measured 2026-10
-        // after batch 4 extended the corpus 22 → 28 rows and the case set
-        // 17 → 24 (graph / explicit-filter / CJK-content / global cases):
-        // MRR 1.000 / NDCG@5 0.9979 / hit@3 100%. The one imperfect case
-        // is cross-type-migration (NDCG 0.950): under the whole-corpus IDF
+        // Regression baseline for the CURRENT pipeline. Re-measured 2026-12-02
+        // on the v0.9.0 per-bucket search path (search_unified): identical to
+        // the numbers first measured 2026-10 after batch 4 extended the
+        // corpus 22 → 28 rows and the case set 17 → 24 (graph /
+        // explicit-filter / CJK-content / global cases) — MRR 1.000 /
+        // NDCG@5 0.9979 / hit@3 100%. The one imperfect case is
+        // cross-type-migration (NDCG 0.950): under the whole-corpus IDF
         // the f-fts5-keywords distractor slips between the two expected ids
         // (RR stays 1.0) — the per-type tables suppressed it only because
         // their IDF corpora were isolated, which is exactly the artifact
