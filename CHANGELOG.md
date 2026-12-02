@@ -5,6 +5,17 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.3] - 2026-12-02
+
+### Added
+- **Two CJK golden-set cases pinning the observed semantic behavior for Chinese queries** (all `#[cfg(feature = "semantic")]`, dual-tokenizer verified — jieba and per-char builds both pass): (1) `semantic_cjk_heavy_query_degenerates_empty_current_state` pins the observed defect as the current contract — CJK-heavy queries (release/review/incident cases) return EMPTY under semantic fusion because every candidate falls below the 0.7 BM25-arm gate (calibrated 0.55–0.62, instrumented), while the same queries score MRR 1.000 on the pure-BM25 baseline; the assertion message states it must flip to non-empty once a per-language/per-model gate policy lands (layer-2 measurement first); (2) `semantic_cjk_shared_axis_paraphrase_holds_rank0` proves the injection seam and stub work for Chinese texts — a Chinese paraphrase sharing the target's unit axis holds rank 0, isolating the defect to gate semantics rather than the injection layer.
+
+### Fixed
+- **Five fuse doc/comments corrected to match actual behavior** (`fusion.rs` `BM25_ARM_MIN_RELEVANCE` doc ×2 + test comment, `embedding_service.rs` fuse doc + inline comment): the docs previously claimed sub-gate candidates "stay in the result set via the cosine arm or the reranker's static priors" — in reality a sub-gate candidate with no cosine rank is DROPPED from the fused list entirely (fusion returns the union of the two arms); the measured-band narrative is retained, and a future per-language/per-model gate policy is flagged as the place where retention gets re-decided. Zero behavior change.
+- **Doc typo**: the English paraphrase golden test referenced case `paraphrase-db-blink`; the actual case id is `paraphrase-db-bloat` (comment fix; the v0.9.0 historical CHANGELOG entry is left as-is per convention).
+
+> Layer-2 note (deferred to a dedicated session): real-model measurement of the Chinese pipeline — MiniLM [UNK] rate, Chinese BM25 relevance bands under jieba vs per-char tokenization, cosine distribution vs the 0.25 floor — plus the composite full-empty mechanism (query_best normalization dimension discovered during this round). Layer 1 only pins behavior; no threshold or retention-policy change.
+
 ## [0.9.2] - 2026-12-02
 
 ### Added

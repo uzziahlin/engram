@@ -26,10 +26,14 @@ pub const SINGLE_ARM_CEILING: f32 = 0.7;
 /// Minimum calibrated BM25 relevance (`SearchResult::relevance_score` — the
 /// per-query `raw/query_best` normalization times the query-term coverage
 /// factor) a candidate needs to enter the BM25 arm's rank sequence during
-/// semantic fusion. Below it the candidate STAYS in the result set (it still
-/// surfaces via the cosine arm or the reranker's static priors) — it just
-/// stops claiming BM25 arm ranks, because weak lexical evidence must not
-/// outrank a perfect semantic match.
+/// semantic fusion. Below it the candidate stops claiming BM25 arm ranks —
+/// weak lexical evidence must not outrank a perfect semantic match — and
+/// when the cosine arm does not rank it either, it is DROPPED from the fused
+/// list entirely: fusion returns the union of the two arms, so a sub-gate
+/// candidate without a cosine rank never reaches the reranker (pinned end to
+/// end by the semantic golden tests in eval.rs). A future per-language /
+/// per-model gate policy must re-decide whether such candidates should be
+/// retained.
 ///
 /// Measured calibration (2026-11, eval corpus 28 rows + scale corpus 1120
 /// rows), which is why this is 0.7 and not the 0.4 first sketched for it:
@@ -49,7 +53,9 @@ pub const SINGLE_ARM_CEILING: f32 = 0.7;
 /// match keeps it. Cost, accepted and stated: real partial matches with
 /// calibrated relevance in [0.44, 0.675] also lose the arm on the semantic
 /// path — they surface through the cosine arm instead (a partial lexical
-/// overlap usually implies one) or the reranker priors. The pure-BM25 path
+/// overlap usually implies one); when it does not, they drop out of the
+/// fused list outright (the measured CJK-mixed-query full-empty golden cases
+/// are exactly this shape). The pure-BM25 path
 /// never gates: without an embedder there is no fusion and no suppression.
 pub const BM25_ARM_MIN_RELEVANCE: f32 = 0.7;
 
@@ -268,7 +274,11 @@ mod tests {
             None
         };
         // Noise: no BM25 arm, no cosine rank either (pure lexical fluke) →
-        // fused relevance 0.0, survives only on reranker priors.
+        // fused relevance 0.0. In the real fuse path absent-from-BOTH means
+        // the candidate never enters the fused list at all (dropped, not
+        // carried by reranker priors — see EmbeddingService::fuse, which
+        // fuses only the union of the two arms); this pure-function level
+        // just pins the 0.0.
         let noise_fused = rrf_two_arm(noise_bm25_arm, None);
         // True paraphrase match: cosine rank 0, nothing lexical.
         let match_fused = rrf_two_arm(None, Some(0));

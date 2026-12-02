@@ -475,10 +475,14 @@ impl EmbeddingService {
     ///
     /// - **BM25-arm gate** (`fusion::bm25_arm_admits`): candidates whose
     ///   calibrated BM25 relevance is below `fusion::BM25_ARM_MIN_RELEVANCE`
-    ///   keep their result-set slot but do NOT enter the BM25 arm's rank
-    ///   sequence — OR-fallback noise must not claim rank 0 over a perfect
-    ///   semantic match. They surface via the cosine arm or the reranker's
-    ///   static priors.
+    ///   do NOT enter the BM25 arm's rank sequence — OR-fallback noise must
+    ///   not claim rank 0 over a perfect semantic match. The fused list is
+    ///   the union of the two arms, so a sub-gate candidate the cosine arm
+    ///   does not rank either is dropped from the results entirely — the
+    ///   measured CJK-mixed-query full-empty cases in the eval golden set are
+    ///   exactly this shape (see `fusion::BM25_ARM_MIN_RELEVANCE` for the
+    ///   measured calibration behind the threshold; a future per-language /
+    ///   per-model gate policy re-decides retention).
     /// - **Vector-arm gate** (`min_cosine`): `top_k_cosine` results below
     ///   the configured cosine floor are dropped ONCE here, which covers
     ///   both consumers — the vector ARM ranking (no rank for noise) and
@@ -589,7 +593,9 @@ impl EmbeddingService {
         // RRF relevance: the BM25 arm ranks by the gated caller's input
         // order (BM25-sorted — filters retain order), the vector arm by
         // cosine order. Candidates absent from an arm keep the other arm
-        // alone; absent from BOTH = 0.0 → reranker priors only.
+        // alone; absent from BOTH they never enter `fused` below (the union
+        // of the two arms) and are dropped here — the 0.0 relevance this
+        // loop assigns them is never seen by the reranker.
         let bm25_rank_of: HashMap<&str, usize> = bm25_ids
             .iter()
             .enumerate()

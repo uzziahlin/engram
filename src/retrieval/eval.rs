@@ -1406,6 +1406,15 @@ mod tests {
     // (DefaultMemoryProvider::swap_embedder_for_test) and pin the fusion
     // behavior END TO END on the golden corpus, in the exact state a
     // deployment reaches after `engram reindex`.
+    //
+    // Layer-1 scope note: everything here runs on the lookup stub and pins
+    // BEHAVIOR CONTRACTS only. Real-model measurements — MiniLM's [UNK] rate
+    // on CJK text, the Chinese BM25 relevance band under jieba vs per-char,
+    // the Chinese cosine distribution against the 0.25 min_cosine floor —
+    // belong to a dedicated measurement session before any gate/threshold
+    // behavior changes (see
+    // semantic_cjk_heavy_query_degenerates_empty_current_state below for the
+    // pinned current state).
 
     /// Deterministic lookup-table stub embedder for the semantic golden
     /// tests. Texts registered at construction return their axis's unit
@@ -1512,6 +1521,12 @@ mod tests {
     const QUERY_LOG_TEXT: &str = "Wired the query log and adoption tracking into search\nEvery search now records its result ids; reading a memory later marks it adopted so rankings can learn from real usage";
     #[cfg(feature = "semantic")]
     const GRAPH_CACHE_TEXT: &str = "Vector cache reloads on PRAGMA data_version change\ncached embedding vectors are reloaded when another process commits, so a stale set never serves";
+    /// f-cjk-lock's embedding text (failure = incident + "\n" + root_cause),
+    /// the pivot of the CJK paraphrase case — Chinese text through the same
+    /// joins as the English consts above.
+    #[cfg(feature = "semantic")]
+    const CJK_LOCK_TEXT: &str =
+        "多进程写入时数据库文件被锁死\n多个进程同时打开同一个数据库文件，写锁互相阻塞";
 
     /// Round-7 "paraphrase structural suppression" fix, end to end: the
     /// paraphrase-db-blink golden query shares an axis with its target
@@ -1683,7 +1698,9 @@ mod tests {
     /// cosine rank either) drop out of the fused list, and the survivors are
     /// re-scored on arm ranks instead of calibrated BM25 relevance. The
     /// CJK-heavy procedural-release/review/incident queries are the observed
-    /// fully-empty cases: every candidate sits below the gate. What the
+    /// fully-empty cases: every candidate sits below the gate — pinned
+    /// explicitly per query by
+    /// semantic_cjk_heavy_query_degenerates_empty_current_state. What the
     /// floor itself must guarantee is narrower and pinned here: no filler in,
     /// no survivor reordered, no primary moved.
     #[cfg(feature = "semantic")]
@@ -1716,6 +1733,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The observed CJK degradation, pinned as a CURRENT-STATE contract: the
+    /// three mixed Chinese/English golden queries (procedural-release /
+    /// procedural-review / procedural-incident) come back EMPTY with semantic
+    /// enabled under the all-orthogonal stub. Measured on this corpus under
+    /// BOTH tokenizers (per-char and jieba): every BM25 candidate's calibrated
+    /// relevance lands at ~0.55-0.62 — the query's unmatched CJK tokens
+    /// depress the coverage factor — below the 0.7 `BM25_ARM_MIN_RELEVANCE`
+    /// gate, and with no cosine rank either (stub vectors all orthogonal) the
+    /// gate drops every candidate from the fused list (see
+    /// `EmbeddingService::fuse` and
+    /// all_orthogonal_stub_degenerates_to_bm25_baseline). Pure BM25 ranks each
+    /// query's primary first (aggregate_quality_baseline, MRR 1.000), so
+    /// semantic ON is strictly WORSE than semantic OFF for these queries.
+    /// This is the documented defect, pinned so it cannot drift silently in
+    /// either direction: when a per-language/per-model gate policy lands
+    /// (layer-2 measurement first — see the section header comment above),
+    /// flip this assertion to non-empty with the primary held.
+    ///
+    /// (The pure-Chinese "每天晚上自动备份数据" query is ALSO fully empty
+    /// under the jieba CI build, but under per-char its target still clears
+    /// the gate and surfaces — its emptiness is tokenizer-dependent, so it is
+    /// deliberately not pinned here.)
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn semantic_cjk_heavy_query_degenerates_empty_current_state() {
+        let degenerate = semantic_harness(QueryTargetEmbedder::new(&[])).unwrap();
+        for query in [
+            "release 发布流程",
+            "code review 代码评审 checklist",
+            "incident response steps",
+        ] {
+            let results = degenerate
+                .search_core(query, EVAL_PROJECT, None, &[], None, EVAL_K)
+                .unwrap();
+            assert!(
+                results.is_empty(),
+                "the CJK-heavy query {query:?} is an observed fully-empty case under the \
+                 semantic gate; a non-empty result means the gate policy changed — re-pin \
+                 consciously, got {:?}",
+                results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    /// Chinese paraphrase through the same seam: the CJK target's embedding
+    /// text and a pure-Chinese paraphrase query share a stub axis (cosine
+    /// rank 0) while every other row is orthogonal, and the target must hold
+    /// primary rank 1 — the Chinese twin of
+    /// semantic_rank0_paraphrase_holds_primary_rank. This pins that the
+    /// injection seam and the lookup stub work for CJK text end to end, so
+    /// the mixed-query emptiness pinned by
+    /// semantic_cjk_heavy_query_degenerates_empty_current_state is a GATE
+    /// semantics issue (calibrated BM25 relevance vs the 0.7 threshold), not
+    /// an injection-layer issue. Verified under both tokenizers (per-char and
+    /// jieba): on this query the target is dual-armed — its BM25 calibrated
+    /// relevance clears the gate — so no single-armed tie can displace it.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn semantic_cjk_shared_axis_paraphrase_holds_rank0() {
+        const PARAPHRASE_QUERY: &str = "多个进程并发写同一个数据库文件";
+        let provider = semantic_harness(QueryTargetEmbedder::new(&[
+            (CJK_LOCK_TEXT, 0),
+            (PARAPHRASE_QUERY, 0),
+        ]))
+        .unwrap();
+        let results = provider
+            .search_core(PARAPHRASE_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        assert_eq!(
+            rank_of(&results, "f-cjk-lock"),
+            Some(1),
+            "the CJK rank-0 paraphrase target must hold primary rank, got {:?}",
+            results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
     }
 
     /// Global scope through the semantic arm: the `*` wildcard takes the
