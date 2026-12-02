@@ -870,6 +870,10 @@ pub fn harness(config: crate::config::Config) -> Result<DefaultMemoryProvider> {
 mod tests {
     use super::*;
     use crate::retrieval::bm25::BM25Retriever;
+    // Semantic golden tests insert rows through the provider trait (the
+    // repository rides inside it and eval.rs must not reach into it).
+    #[cfg(feature = "semantic")]
+    use crate::mcp::server::MemoryToolProvider;
 
     fn report() -> EvalReport {
         let provider = harness(crate::config::Config::default()).unwrap();
@@ -1390,5 +1394,376 @@ mod tests {
                 .map(|x| (x.id.clone(), x.project_id.clone()))
                 .collect::<Vec<_>>()
         );
+    }
+
+    // ─── Semantic golden tests (feature = "semantic") ────────────────
+    // The fusion path (EmbeddingService::fuse + the round-7 gates: two-arm
+    // RRF, BM25-arm admission, min_cosine floor) was previously only testable
+    // with injected scores at the fusion.rs level or with stubs inside mcp's
+    // own test module — the golden harness itself always ran pure BM25
+    // because a real embedder needs a model download. These tests swap a
+    // deterministic lookup-table embedder into the harness provider
+    // (DefaultMemoryProvider::swap_embedder_for_test) and pin the fusion
+    // behavior END TO END on the golden corpus, in the exact state a
+    // deployment reaches after `engram reindex`.
+
+    /// Deterministic lookup-table stub embedder for the semantic golden
+    /// tests. Texts registered at construction return their axis's unit
+    /// vector — two texts sharing an axis are cosine-1 paraphrases; every
+    /// OTHER text is assigned the lowest free axis on first embed, so all
+    /// unregistered texts are exactly orthogonal to each other and to every
+    /// registered axis (cosine 0 < the 0.25 min_cosine floor: they can never
+    /// enter the vector arm). Fully deterministic on the fixed corpus and
+    /// fixed query set. Third stub embedder in the tree (the private
+    /// StubEmbedder in embedding_service.rs and RecordingEmbedder in
+    /// server_tests.rs predate it) — promote to a shared test fixture only
+    /// if a fourth consumer appears.
+    #[cfg(feature = "semantic")]
+    struct QueryTargetEmbedder {
+        /// Wide enough that the corpus, the queries, and every test-inserted
+        /// row each get a private axis.
+        dim: usize,
+        /// Registered text → its fixed axis (shared by a paraphrase pair).
+        axes: std::collections::HashMap<String, usize>,
+        /// First-seen axis assignment for unregistered texts, so a repeat
+        /// embed of the same text returns the same vector (multi-search
+        /// tests re-embed the same query).
+        assigned: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    }
+
+    #[cfg(feature = "semantic")]
+    impl QueryTargetEmbedder {
+        const DIM: usize = 128;
+
+        /// `pairs` maps a text to its axis; give a target's embedding text
+        /// and the query the SAME axis to make them cosine-1 paraphrases.
+        fn new(pairs: &[(&'static str, usize)]) -> Self {
+            Self {
+                dim: Self::DIM,
+                axes: pairs.iter().map(|(t, a)| (t.to_string(), *a)).collect(),
+                assigned: std::sync::Mutex::new(std::collections::HashMap::new()),
+            }
+        }
+
+        fn unit_vector(&self, axis: usize) -> Vec<f32> {
+            let mut v = vec![0.0; self.dim];
+            v[axis] = 1.0;
+            v
+        }
+
+        fn axis_of(&self, text: &str) -> usize {
+            if let Some(&axis) = self.axes.get(text) {
+                return axis;
+            }
+            let mut assigned = self.assigned.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(&axis) = assigned.get(text) {
+                return axis;
+            }
+            let axis = (0..self.dim)
+                .find(|a| {
+                    !self.axes.values().any(|&b| b == *a) && !assigned.values().any(|&b| b == *a)
+                })
+                .expect("QueryTargetEmbedder: out of axes");
+            assigned.insert(text.to_string(), axis);
+            axis
+        }
+    }
+
+    #[cfg(feature = "semantic")]
+    impl crate::retrieval::embedding::EmbeddingProvider for QueryTargetEmbedder {
+        fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(texts
+                .iter()
+                .map(|t| self.unit_vector(self.axis_of(t)))
+                .collect())
+        }
+        fn dim(&self) -> usize {
+            self.dim
+        }
+        fn model_id(&self) -> &str {
+            "eval-stub"
+        }
+    }
+
+    /// Golden harness with `embedder` swapped in and the whole corpus (both
+    /// projects) backfilled under the stub's model id — the exact state a
+    /// deployment reaches after `engram reindex`.
+    #[cfg(feature = "semantic")]
+    fn semantic_harness(embedder: QueryTargetEmbedder) -> Result<DefaultMemoryProvider> {
+        let mut provider = harness(crate::config::Config::default())?;
+        provider.swap_embedder_for_test(Box::new(embedder));
+        provider.reindex_embeddings(None, false, false)?;
+        Ok(provider)
+    }
+
+    /// 1-based rank of `id` in an already-ranked result list.
+    #[cfg(feature = "semantic")]
+    fn rank_of(results: &[crate::retrieval::bm25::SearchResult], id: &str) -> Option<usize> {
+        results.iter().position(|r| r.id == id).map(|i| i + 1)
+    }
+
+    // Embedding texts of the corpus rows the semantic cases pivot on — must
+    // track seed_corpus's wording (the joins are the models' embedding_text:
+    // failure = incident + "\n" + root_cause, episodic = summary + "\n" +
+    // content). A drift here surfaces as a failing test below, not silence.
+    #[cfg(feature = "semantic")]
+    const WAL_GROWTH_TEXT: &str = "The database file and its WAL kept growing without bound over months of use\nArchived rows kept their FTS and embedding payload; WAL was never checkpointed";
+    #[cfg(feature = "semantic")]
+    const QUERY_LOG_TEXT: &str = "Wired the query log and adoption tracking into search\nEvery search now records its result ids; reading a memory later marks it adopted so rankings can learn from real usage";
+    #[cfg(feature = "semantic")]
+    const GRAPH_CACHE_TEXT: &str = "Vector cache reloads on PRAGMA data_version change\ncached embedding vectors are reloaded when another process commits, so a stale set never serves";
+
+    /// Round-7 "paraphrase structural suppression" fix, end to end: the
+    /// paraphrase-db-blink golden query shares an axis with its target
+    /// (cosine rank 0) while every other row is orthogonal, and the target
+    /// must come out at primary rank 1 through fuse → rerank — not
+    /// suppressed by whatever BM25 evidence the corpus's lexical rows
+    /// produce (the pre-v0.9-A code let a single BM25 arm tie or beat a
+    /// perfect cosine match).
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn semantic_rank0_paraphrase_holds_primary_rank() {
+        const PARAPHRASE_QUERY: &str = "database growing maintenance cleanup";
+        let provider = semantic_harness(QueryTargetEmbedder::new(&[
+            (WAL_GROWTH_TEXT, 0),
+            (PARAPHRASE_QUERY, 0),
+        ]))
+        .unwrap();
+        let results = provider
+            .search_core(PARAPHRASE_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        assert_eq!(
+            rank_of(&results, "f-wal-growth"),
+            Some(1),
+            "the semantic rank-0 paraphrase target must hold primary rank, got {:?}",
+            results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// The round-7 P1-1 BM25-arm gate, end to end: a lexical fluke row that
+    /// rides the query's corpus-unique token ("cleanup" — no other row has
+    /// it) through the OR fallback lands at 1-of-4 coverage, inside the
+    /// measured noise band below `BM25_ARM_MIN_RELEVANCE` — it must NOT
+    /// claim a BM25 arm rank that lets it over the semantic rank-0 target.
+    /// The fusion.rs pure-function regression, replayed on the real
+    /// pipeline: fresh + high importance so that IF the gate leaks the fluke
+    /// into the arm at rank 0, its reranker priors beat the target and the
+    /// regression is loud.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn bm25_fluke_noise_cannot_suppress_semantic_rank0() {
+        const PARAPHRASE_QUERY: &str = "database growing maintenance cleanup";
+        let provider = semantic_harness(QueryTargetEmbedder::new(&[
+            (WAL_GROWTH_TEXT, 0),
+            (PARAPHRASE_QUERY, 0),
+        ]))
+        .unwrap();
+        // Inserted AFTER reindex, so the write path itself embeds the fluke
+        // under the stub — its embedding text is unregistered → orthogonal
+        // axis, i.e. no cosine arm either.
+        let fluke = provider
+            .create_episodic(crate::mcp::server::CreateEpisodicInput {
+                project_id: EVAL_PROJECT.into(),
+                session_id: "s-fluke".into(),
+                summary: "cleanup".into(),
+                content: "scheduled the annual zorb festival and repainted the bandstand".into(),
+                files_touched: vec![],
+                related_commits: vec![],
+                importance: 0.9,
+                tags: vec!["fluke".into()],
+            })
+            .unwrap();
+        let fluke_id = fluke["id"].as_str().unwrap().to_string();
+
+        let results = provider
+            .search_core(PARAPHRASE_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        let target_rank = rank_of(&results, "f-wal-growth");
+        assert_eq!(
+            target_rank,
+            Some(1),
+            "semantic rank-0 target must outrank the gated fluke, got {:?} (fluke {fluke_id})",
+            results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+        if let Some(r) = rank_of(&results, &fluke_id) {
+            assert!(
+                r > target_rank.unwrap(),
+                "the fluke (rank {r}) must not outrank the semantic target"
+            );
+        }
+    }
+
+    /// Vector-only materialization: a BM25 zero-hit query (no token overlap
+    /// with any corpus row — pinned corpus-wide by
+    /// zero_hit_query_returns_empty_not_static_fillers) must still surface
+    /// its semantic target, fetched back through the same
+    /// archived/wildcard-aware path as BM25 hits with its identity fields
+    /// intact — and the caller's explicit filters must apply to the vector
+    /// arm too (type_ok / tags_ok / before_ok), not just to the lexical side.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn vector_only_materialization_respects_explicit_filters() {
+        const ZERO_HIT_QUERY: &str = "zzzqxv blorptastic nonexistentterm";
+        let provider = semantic_harness(QueryTargetEmbedder::new(&[
+            (QUERY_LOG_TEXT, 0),
+            (ZERO_HIT_QUERY, 0),
+        ]))
+        .unwrap();
+
+        let results = provider
+            .search_core(ZERO_HIT_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        assert_eq!(
+            results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["e-query-log"],
+            "the zero-hit query must return ONLY the materialized vector-only hit"
+        );
+        assert_eq!(results[0].project_id, EVAL_PROJECT);
+        assert_eq!(results[0].memory_type, "episodic");
+
+        // The same query under a filter the target fails must come back
+        // empty — the vector arm must not bypass explicit filters.
+        let by_type = provider
+            .search_core(
+                ZERO_HIT_QUERY,
+                EVAL_PROJECT,
+                Some("failure"),
+                &[],
+                None,
+                EVAL_K,
+            )
+            .unwrap();
+        assert!(
+            by_type.is_empty(),
+            "memory_type filter must apply to vector-only hits"
+        );
+        let by_tags = provider
+            .search_core(
+                ZERO_HIT_QUERY,
+                EVAL_PROJECT,
+                None,
+                &["nonexistent-tag".to_string()],
+                None,
+                EVAL_K,
+            )
+            .unwrap();
+        assert!(
+            by_tags.is_empty(),
+            "tags filter must apply to vector-only hits"
+        );
+        // e-query-log was seeded 2 days ago; a 3-day cutoff excludes it.
+        let now = chrono::Utc::now().timestamp();
+        let by_time = provider
+            .search_core(
+                ZERO_HIT_QUERY,
+                EVAL_PROJECT,
+                None,
+                &[],
+                Some(now - 3 * 86_400),
+                EVAL_K,
+            )
+            .unwrap();
+        assert!(
+            by_time.is_empty(),
+            "before filter must apply to vector-only hits"
+        );
+    }
+
+    /// The min_cosine floor as behavior: with every vector exactly
+    /// orthogonal (all cosines 0 < the 0.25 floor) the vector arm is EMPTY
+    /// for every golden case — nothing may be materialized and no vector
+    /// rank may be injected, so each case's degenerate ranking must stay an
+    /// order-preserving subsequence of the pure-BM25 baseline, starting at
+    /// the same head.
+    ///
+    /// NOT the contract (measured, so the test does not rot into a
+    /// tautology): exact list equality with the baseline. Even with an empty
+    /// vector arm, `EmbeddingService::fuse` still runs the BM25-arm gate —
+    /// sub-`BM25_ARM_MIN_RELEVANCE` candidates lose their arm and (having no
+    /// cosine rank either) drop out of the fused list, and the survivors are
+    /// re-scored on arm ranks instead of calibrated BM25 relevance. The
+    /// CJK-heavy procedural-release/review/incident queries are the observed
+    /// fully-empty cases: every candidate sits below the gate. What the
+    /// floor itself must guarantee is narrower and pinned here: no filler in,
+    /// no survivor reordered, no primary moved.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn all_orthogonal_stub_degenerates_to_bm25_baseline() {
+        let degenerate = semantic_harness(QueryTargetEmbedder::new(&[])).unwrap();
+        let baseline = harness(crate::config::Config::default()).unwrap();
+        let deg = run_eval(&degenerate).unwrap();
+        let base = run_eval(&baseline).unwrap();
+        for (d, b) in deg.cases.iter().zip(base.cases.iter()) {
+            assert_eq!(d.case_id, b.case_id);
+            // Order-preserving subsequence: the empty vector arm must add no
+            // filler and must not reorder the surviving BM25-arm candidates.
+            let mut base_iter = b.ranked.iter();
+            for id in &d.ranked {
+                assert!(
+                    base_iter.any(|x| x == id),
+                    "case {}: degenerate result {id} is missing from (or out of order in) the baseline {:?}",
+                    d.case_id, b.ranked
+                );
+            }
+            // The head is the primary: when the degenerate run keeps any
+            // result, its first must be the baseline's primary.
+            if let Some(head) = d.ranked.first() {
+                assert_eq!(
+                    b.ranked.first(),
+                    Some(head),
+                    "case {}: the floor must not move the primary result",
+                    d.case_id
+                );
+            }
+        }
+    }
+
+    /// Global scope through the semantic arm: the `*` wildcard takes the
+    /// same (project, model) cache path, fusion must keep every hit's owning
+    /// project, and the alt-project twin (also reindexed) must survive
+    /// fusion alongside the dual-armed match. Mirrors
+    /// global_search_hits_carry_owner_project under fusion — the wildcard
+    /// semantic path must not fall back or crash.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn global_scope_semantic_fusion_keeps_owner_projects() {
+        const GLOBAL_QUERY: &str = "vector cache reload";
+        let provider = semantic_harness(QueryTargetEmbedder::new(&[
+            (GRAPH_CACHE_TEXT, 0),
+            (GLOBAL_QUERY, 0),
+        ]))
+        .unwrap();
+        let results = provider
+            .search_core(GLOBAL_QUERY, "*", None, &[], None, EVAL_K)
+            .unwrap();
+        // Dual-armed (BM25 + cosine rank 0) → the semantic match tops the list.
+        assert_eq!(
+            results.first().map(|r| r.id.as_str()),
+            Some("e-graph-cache"),
+            "the dual-armed semantic match must rank first, got {:?}",
+            results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            results
+                .iter()
+                .find(|r| r.id == "e-graph-cache")
+                .map(|r| r.project_id.as_str()),
+            Some(EVAL_PROJECT)
+        );
+        let alt = results
+            .iter()
+            .find(|r| r.id == "e-alt-vector-cache")
+            .expect("alt-project twin must survive fusion in global scope");
+        assert_eq!(alt.project_id, EVAL_ALT_PROJECT);
+        // No wildcard leakage of an unowned id (same contract as the BM25
+        // global test).
+        for r in &results {
+            assert!(
+                r.project_id == EVAL_PROJECT || r.project_id == EVAL_ALT_PROJECT,
+                "wildcard hit {} carries unknown project {}",
+                r.id,
+                r.project_id
+            );
+        }
     }
 }

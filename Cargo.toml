@@ -1,6 +1,6 @@
 [package]
 name = "engram"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 rust-version = "1.85"
 description = "A local-first memory system for AI coding agents — persistent engineering knowledge via MCP"

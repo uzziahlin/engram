@@ -5,6 +5,17 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-02
+
+### Added
+- **Semantic golden-set injection seam + deterministic stub embedder** (all under `#[cfg(feature = "semantic")]`, runs in the CI test-features job): a test-only swap seam on `DefaultMemoryProvider` (`swap_embedder_for_test`, ≤14 lines, mirrors the existing `EmbeddingService::with_embedder` test seam) plus a lookup-table stub embedder that maps registered target/query texts onto shared unit axes and gives every other text an exactly-orthogonal axis — so the real fusion path (`rrf_two_arm`, BM25 arm gate, `min_cosine` floor) can be driven end to end on the golden corpus without any model download in CI.
+- **Five fusion-semantics tests pinning the round-7 behavior end to end** (previously covered only by pure-function unit tests): paraphrase rank-0 holds primary rank; gated BM25 fluke noise cannot suppress a perfect cosine match; vector-only materialization respects explicit filters (project/type/tag/before); the all-orthogonal run degenerates to an order-preserving subsequence of the BM25 baseline (no filler, no reorder, no moved primary — degeneration contract verified by instrumentation, NOT an exact-match pass-through: the gate still rewrites relevance and drops sub-floor candidates even with an empty vector arm); and the `"*"` wildcard scope keeps owner projects through fusion without leakage.
+
+### Fixed
+- **CI**: none needed — the new tests ride the existing test-features job.
+
+> Known doc/code mismatch surfaced during testing (pre-existing, unchanged here): `EmbeddingService::fuse`'s doc says gate-below candidates "surface via the reranker's static priors", but the code drops them entirely when no cosine arm rescues them — a semantic decision for a future round.
+
 ## [0.9.1] - 2026-12-02
 
 ### Added
