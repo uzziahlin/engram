@@ -5,6 +5,25 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.1] - 2026-12-03
+
+> **P0 embedding-pipeline fix** — the released tokenizer carries `padding: Fixed 128` which engram never overrode, and `forward` ran without an attention mask, so mean pooling averaged all 128 positions **including [PAD]**. Every pairing's cosine was squashed into 0.62–0.91, making `min_cosine` 0.25 effectively inert. This release restores the design priors. **⚠️ After upgrading, run `engram reindex`** — existing vector caches were produced by the old pipeline and are semantically stale (model_id intentionally unchanged; see notes).
+
+### Fixed
+- **tokenizer padding disabled** (`embedding.rs from_local`): `with_padding(None)` after the truncation override — batch=1 needs no padding; without the override every encode returned exactly 128 ids and [PAD] entered attention AND the mean.
+- **attention mask into forward + masked mean**: `get_attention_mask()` → `[1, seq]` Tensor → `BertModel::forward(..., Some(&mask))` (candle treats 0/1 as keep/mask); mean denominator = valid token count, matching sentence-transformers official mean pooling (CLS/SEP included, all attention=1 positions). The mask still rides into forward explicitly as a defensive contract: if batching ever re-enables padding, the masking semantics cannot silently regress.
+
+### Verified (real-model anchor tests, `#[ignore]`)
+- English unrelated: **0.0787** (< 0.15, below min_cosine 0.25) — exactly matches the corrected-pipeline prediction, digit for digit.
+- English paraphrase: **0.3687** (> 0.30) — digit-for-digit.
+- paraphrase/unrelated gap: **0.29** (the broken pipeline only managed ~0.14).
+
+### Known remaining limitation (documented, deferred)
+- Chinese unrelated pairs remain 0.59+ under the corrected pipeline (backup query to its true target 0.5369 < to an unrelated sentence 0.5925) — MiniLM's Chinese semantic-arm **ranking** is broken ([UNK]-dominated, 76–88%), which no floor/gate tuning can rescue; language-split gating (landed in v0.10.0) covers the BM25 side, the semantic-arm split (S3) and a multilingual model (P2) are re-evaluated after this fix. Doc notes carried in `embedding.rs`.
+
+### Also in this release
+- `cjk_bm25_arm_gate` calibrated **0.4 → 0.45** (docs + flip test): the measured Chinese true-target band is [0.48, 0.61] (mixed) / 0.5125 (pure-Chinese jieba) / 0.74 (per-char), the only observed false positive is a per-char single-char fluke at 0.4269, and the unique observation gap is [0.4269, 0.4800) — 0.45 sits mid-gap-upper, blocks the fluke, rescues every observed true target. Flip test gains the pure-Chinese backup case (0.5125 jieba / 0.74 per-char, both builds ≥ 0.45 — no cfg split needed; the v0.9.3 tokenizer-dependent golden-shape question is dissolved).
+
 ## [0.10.0] - 2026-12-03
 
 > Layer-2 CJK investigation lands: the root cause of empty Chinese-query results is now measured and formalized, and the recommended P1 fix — a language-aware BM25-arm gate — ships as an **opt-in config knob with zero behavior change by default**.

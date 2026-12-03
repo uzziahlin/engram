@@ -1879,15 +1879,24 @@ mod tests {
     /// policy landed as `SemanticConfig::cjk_bm25_arm_gate` (default None =
     /// the pinned empty state stays bit-for-bit; THIS test pins the opt-in
     /// flip): with a CJK gate configured, the Chinese-mixed golden queries
-    /// return non-empty results with their primary in the list.
+    /// AND the pure-Chinese backup query return non-empty results with
+    /// their primary in the list.
     ///
     /// Measured on this corpus under BOTH tokenizers (per-char and jieba):
     /// the primaries' calibrated BM25 relevance is 0.48 / 0.5357 per-char
-    /// and 0.5667 / 0.61 jieba — every one above the configured 0.4, every
-    /// one below the English-calibrated 0.7 (layer-2 anchor-1 companion
-    /// measurement, see `fusion::BM25_ARM_MIN_RELEVANCE`). With the stub's
-    /// vectors all orthogonal (empty cosine arm) the ONLY thing un-empting
-    /// them is the gate change — nothing else could have.
+    /// and 0.5667 / 0.61 jieba (mixed queries) plus 0.5125 jieba / 0.7400
+    /// per-char (the pure-Chinese backup query) — every one above the
+    /// calibrated 0.45, every one below the English-calibrated 0.7 (layer-2
+    /// anchor-2 measurement, see `fusion::BM25_ARM_MIN_RELEVANCE` for the
+    /// full band table, including the 0.4269 per-char fluke that 0.45
+    /// blocks). 0.45 clears under BOTH builds (0.5125 jieba and 0.7400
+    /// per-char), so the backup case needs no cfg split — the
+    /// tokenizer-dependent baseline emptiness of that query stays
+    /// deliberately not pinned in
+    /// semantic_cjk_heavy_query_degenerates_empty_current_state. With the
+    /// stub's vectors all orthogonal (empty cosine arm) the ONLY thing
+    /// un-empting these queries is the gate change — nothing else could
+    /// have.
     ///
     /// Deliberately NOT flipped: `incident response steps` — pure English,
     /// zero CJK characters, so the language gate must not apply to it. Its
@@ -1899,11 +1908,14 @@ mod tests {
     #[test]
     fn cjk_bm25_arm_gate_config_rescues_cjk_mixed_queries() {
         let mut config = crate::config::Config::default();
-        config.semantic.cjk_bm25_arm_gate = Some(0.4);
+        config.semantic.cjk_bm25_arm_gate = Some(0.45);
         let provider = semantic_harness_with(config, QueryTargetEmbedder::new(&[])).unwrap();
         for (query, primary) in [
             ("release 发布流程", "p-release"),
             ("code review 代码评审 checklist", "p-review"),
+            // Pure-Chinese query, 0.5125 jieba / 0.7400 per-char — both
+            // ≥ 0.45, so this case passes under both builds.
+            ("每天晚上自动备份数据", "p-cjk-backup"),
         ] {
             let results = provider
                 .search_core(query, EVAL_PROJECT, None, &[], None, EVAL_K)

@@ -81,9 +81,35 @@ pub const SINGLE_ARM_CEILING: f32 = 0.7;
 /// queries return EMPTY (pinned by
 /// `semantic_cjk_heavy_query_degenerates_empty_current_state`). The
 /// language-aware override [`effective_bm25_arm_gate`] exists for exactly
-/// that shape; its starting value is deliberately configurable (default
-/// None = this constant everywhere) until the Chinese BM25 relevance band
-/// (layer-2 anchor 2) is measured on CJK-heavy corpora.
+/// that shape; its value is deliberately configurable (default
+/// None = this constant everywhere).
+///
+/// The Chinese BM25 relevance band IS now measured (layer-2 anchor 2,
+/// 2026-12, the 28-row golden corpus under BOTH tokenizers — pinned in
+/// eval.rs `cjk_bm25_arm_gate_config_rescues_cjk_mixed_queries`; the
+/// per-char/jieba values below are exact calibrated-relevance observations
+/// from that corpus):
+/// - true targets: 0.4800 / 0.5357 per-char and 0.5667 / 0.6100 jieba on
+///   the mixed golden queries, plus 0.5125 jieba / 0.7400 per-char on the
+///   pure-Chinese backup query — a rescuable band of [0.48, 0.61]
+///   (mixed) + 0.5125 (pure-CJK jieba) / 0.74 (pure-CJK per-char), which
+///   almost exactly overlaps the English weak-partial band above;
+/// - the ONE false positive in that rescuable band: 0.4269, a per-char
+///   single-character high-IDF fluke (the `程` of `release 发布流程`
+///   OR-matching f-cjk-lock's `进程`) — it does not exist under jieba,
+///   whose word-level segmentation naturally filters it;
+/// - all 7 sub-0.4 observations are secondary rows, NOT a single true
+///   target among them.
+///
+/// The only measured gap separating the fluke from every true target is
+/// [0.4269, 0.4800), so the recommended `cjk_bm25_arm_gate` calibration is
+/// **0.45** (upper-middle of that gap, the same calibration logic as this
+/// constant's 0.7): it blocks the observed per-char fluke AND rescues every
+/// measured true target, tightest margin 0.03 (0.4800). Honest caveat: the
+/// calibration corpus is small (28 rows, 11 observed candidates) —
+/// re-measure on CJK-heavy corpora before tightening further. English
+/// queries never see this value: [`CJK_GATE_TRIGGER_RATIO`] keeps them on
+/// this constant.
 pub const BM25_ARM_MIN_RELEVANCE: f32 = 0.7;
 
 /// Fraction of CJK characters (in the [`is_cjk_character`] sense, i.e.
@@ -191,11 +217,15 @@ pub fn rrf_fuse(lists: &[Vec<String>], k: f32) -> Vec<String> {
 /// perfect single now, where the old scale made it 1.98×).
 ///
 /// Why ranks instead of the pre-RRF `max(normalized_bm25, cosine)`: embedding
-/// cosine has a heavy noise floor (MiniLM scores unrelated pairs 0.25-0.45,
-/// right where calibrated BM25 scores for weak-but-real matches land), so
-/// max-injection let pure noise override real lexical evidence. Ranks are
-/// scale-blind by construction — a noise-floor cosine can at best earn its
-/// own arm's rank, never overwrite the other arm's.
+/// cosine has a heavy noise floor (at design time unrelated pairs were
+/// believed to score 0.25-0.45 — right where calibrated BM25 scores for
+/// weak-but-real matches land — so max-injection let pure noise override
+/// real lexical evidence). Ranks are scale-blind by construction — a
+/// noise-floor cosine can at best earn its own arm's rank, never overwrite
+/// the other arm's. (2026-12 re-measure on the corrected embed pipeline,
+/// see `retrieval::embedding`: unrelated ≈ 0.08, paraphrase ≈ 0.37 — the
+/// rank-blindness argument stands regardless of where the floor actually
+/// sits.)
 pub fn rrf_two_arm(bm25_rank: Option<usize>, cosine_rank: Option<usize>) -> f32 {
     let arm = |rank: usize| 1.0 / (RRF_K + rank as f32);
     match (bm25_rank, cosine_rank) {

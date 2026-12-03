@@ -405,9 +405,13 @@ pub struct SemanticConfig {
     /// vector ranking nor get materialized as vector-only hits (round-7
     /// P1-2 — without a floor, MiniLM's noise floor made every query
     /// "match" ~top_k documents and zero-hit queries return filler). 0.25
-    /// sits just under MiniLM's measured noise floor (unrelated pairs score
-    /// 0.25-0.45): raise it if your corpus produces noisy weak hits, lower
-    /// it only if genuinely relevant memories are being dropped.
+    /// sits just under MiniLM's measured unrelated-pair band on the
+    /// corrected embed pipeline (2026-12 measured: unrelated ≈ 0.08,
+    /// paraphrase ≈ 0.37; before that fix — the tokenizer.json's built-in
+    /// Fixed-128 padding + PAD-inclusive mean, see `retrieval::embedding` —
+    /// ALL pairs collapsed into 0.62-0.91 and this floor never fired):
+    /// raise it if your corpus produces noisy weak hits, lower it only if
+    /// genuinely relevant memories are being dropped.
     #[serde(default = "SemanticConfig::default_min_cosine")]
     pub min_cosine: f32,
     /// Language-aware override of the semantic fusion's BM25-arm gate for
@@ -417,13 +421,19 @@ pub struct SemanticConfig {
     /// layer-2 measurement (2026-12, see the constant's doc) showed Chinese
     /// mixed queries land at calibrated BM25 relevance 0.43–0.61 across
     /// both tokenizers — every candidate drops below 0.7 and the query
-    /// returns EMPTY. Setting this (e.g. 0.4) applies the lower gate to
-    /// queries whose CJK character ratio reaches
-    /// `fusion::CJK_GATE_TRIGGER_RATIO` (0.1); pure-English queries keep
-    /// 0.7. Deliberately conservative until the Chinese BM25 relevance band
-    /// is measured on CJK-heavy corpora (layer-2 anchor 2): the starting
-    /// value is a guess that un-empties the golden mixed queries, not a
-    /// calibrated threshold — expect to re-tune it after that measurement.
+    /// returns EMPTY. Setting this applies the lower gate to queries whose
+    /// CJK character ratio reaches `fusion::CJK_GATE_TRIGGER_RATIO` (0.1);
+    /// pure-English queries keep 0.7.
+    ///
+    /// Measured calibration (2026-12, layer-2 anchor 2 — full band table on
+    /// `fusion::BM25_ARM_MIN_RELEVANCE`): the only measured gap between the
+    /// one false positive (0.4269, a per-char single-character fluke that
+    /// jieba never produces) and the lowest true target (0.4800) is
+    /// [0.4269, 0.4800), so **0.45** is the recommended value — it blocks
+    /// the fluke and rescues every measured true target (0.4800 / 0.5357 /
+    /// 0.5667 mixed, 0.5125 pure-CJK jieba, 0.7400 pure-CJK per-char),
+    /// tightest margin 0.03. Calibrated on the 28-row golden corpus;
+    /// re-measure on CJK-heavy corpora before tightening.
     #[serde(default)]
     pub cjk_bm25_arm_gate: Option<f32>,
 }
