@@ -5,6 +5,23 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-03
+
+> Layer-2 CJK investigation lands: the root cause of empty Chinese-query results is now measured and formalized, and the recommended P1 fix — a language-aware BM25-arm gate — ships as an **opt-in config knob with zero behavior change by default**.
+
+### Added
+- **`[semantic] cjk_bm25_arm_gate` (optional, default unset = behavior unchanged)**: a language-aware BM25-arm gate. When set (e.g. `0.4`), queries whose CJK character ratio ≥ 0.1 (`fusion::CJK_GATE_TRIGGER_RATIO`) use the configured gate instead of the English-calibrated 0.7 — rescuing CJK-heavy queries that the English-calibrated gate zeroes out. The golden-set flip case demonstrates exactly this: with the knob set, the two CJK mixed queries revive with their primaries held; with it unset, the pinned empty-state contract (v0.9.3) stays exactly as-is. Config validated `[0,1]` finite at load (min_cosine precedent); known-keys table pinned by test.
+- **Layer-2 UNK-rate measurement formalized** (`cjk_unk_rate_matches_pilot_numbers`, `#[ignore]` — real tokenizers path, no model download): pins the pilot measurements that motivated this change — MiniLM's 30522-token vocabulary contains only 265 single-char CJK tokens (0.87%), so golden-corpus Chinese texts tokenize to **75.8%–87.5% [UNK]** (f-cjk-lock 83.3%, `数据库文件被锁死` 87.5%, `每天晚上自动备份数据` 80.0%, p-cjk-backup 75.8%; docs aggregate 79.4%). Consequence: Chinese embeddings are dominated by [UNK] vectors — **high-similarity garbage that the 0.25 floor cannot filter**, which is why "lower the gate" alone was rejected in favor of language-aware splitting.
+- **Two first-principles corrections recorded**: (1) `BertPreTokenizer` splits CJK per-character, so jieba pre-tokenization has ZERO effect on MiniLM [UNK] rates (jieba only affects the BM25/FTS side); (2) the tokenizer.json default truncation of 128 is overridden to 512 on the embed path (`embedding.rs from_local`).
+
+### Changed
+- `fusion`: gate application refactored into `effective_bm25_arm_gate(query, configured)` + `bm25_arm_admits_with` (the 0.7 constant delegates to it — backward compatible); `BM25_ARM_MIN_RELEVANCE` doc now records the measured Chinese calibrated band 0.43–0.61 (dual tokenizer) alongside the English bands.
+- Test seam: `EmbeddingService::swap_embedder_for_test` now swaps **in place** (preserving `lazy_config`) instead of rebuilding the whole service — required so the configured gate reaches `fuse`; embedder-slot semantics (never-backoff reset) mirror `with_embedder` exactly.
+
+### Known scope notes
+- The flip covers the two CJK **mixed** golden queries; the pure-English `incident response steps` empty case is a query_best-normalization × coverage mechanism (language-independent, deliberately NOT flipped — pinned to stay empty under the gate to prevent scope drift). A pure-Chinese query (`每天晚上自动备份数据`, jieba calibrated 0.5125) benefits from the gate too but its golden shape is tokenizer-dependent — calibration deferred to the remaining layer-2 anchor (BM25 band measurement under jieba vs per-char; model cosine-distribution anchor not yet run).
+- The default `0.4` suggestion is NOT yet Chinese-calibrated — it is a conservative rescue value; calibrate after the remaining layer-2 measurement.
+
 ## [0.9.3] - 2026-12-02
 
 ### Added

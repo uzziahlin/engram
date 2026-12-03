@@ -457,18 +457,20 @@ impl DefaultMemoryProvider {
         }
     }
 
-    /// Test-only seam: swap in a service built around a stub embedder so
-    /// out-of-module harnesses (retrieval::eval's semantic golden tests) can
-    /// drive the real fusion path without a model download. In-module tests
-    /// mutate the private field directly (server_tests.rs is a child of this
-    /// module; eval.rs is not — hence this seam, mirroring
-    /// `EmbeddingService::with_embedder`).
+    /// Test-only seam: swap in a stub embedder so out-of-module harnesses
+    /// (retrieval::eval's semantic golden tests) can drive the real fusion
+    /// path without a model download. Delegates to the in-place
+    /// `EmbeddingService::swap_embedder_for_test` — NOT a whole-service
+    /// rebuild (that would reset the lazy config and silently drop configured
+    /// semantic knobs like `cjk_bm25_arm_gate`). In-module tests mutate the
+    /// private field directly (server_tests.rs is a child of this module;
+    /// eval.rs is not — hence this seam).
     #[cfg(all(test, feature = "semantic"))]
     pub(crate) fn swap_embedder_for_test(
         &mut self,
         embedder: Box<dyn crate::retrieval::embedding::EmbeddingProvider>,
     ) {
-        self.embedding = EmbeddingService::with_embedder(embedder);
+        self.embedding.swap_embedder_for_test(embedder);
     }
 
     /// Borrow the repository. No lock needed: MemoryRepository holds an r2d2

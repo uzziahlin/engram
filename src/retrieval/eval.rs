@@ -1496,13 +1496,26 @@ mod tests {
 
     /// Golden harness with `embedder` swapped in and the whole corpus (both
     /// projects) backfilled under the stub's model id — the exact state a
-    /// deployment reaches after `engram reindex`.
+    /// deployment reaches after `engram reindex`. Config-aware form for the
+    /// knobs tests need to drive (e.g. `semantic.cjk_bm25_arm_gate`); the
+    /// plain `semantic_harness` keeps the default config.
     #[cfg(feature = "semantic")]
-    fn semantic_harness(embedder: QueryTargetEmbedder) -> Result<DefaultMemoryProvider> {
-        let mut provider = harness(crate::config::Config::default())?;
+    fn semantic_harness_with(
+        config: crate::config::Config,
+        embedder: QueryTargetEmbedder,
+    ) -> Result<DefaultMemoryProvider> {
+        let mut provider = harness(config)?;
         provider.swap_embedder_for_test(Box::new(embedder));
         provider.reindex_embeddings(None, false, false)?;
         Ok(provider)
+    }
+
+    /// Golden harness with `embedder` swapped in and the whole corpus (both
+    /// projects) backfilled under the stub's model id — the exact state a
+    /// deployment reaches after `engram reindex`.
+    #[cfg(feature = "semantic")]
+    fn semantic_harness(embedder: QueryTargetEmbedder) -> Result<DefaultMemoryProvider> {
+        semantic_harness_with(crate::config::Config::default(), embedder)
     }
 
     /// 1-based rank of `id` in an already-ranked result list.
@@ -1857,6 +1870,236 @@ mod tests {
                 r.id,
                 r.project_id
             );
+        }
+    }
+
+    /// The flip side of semantic_cjk_heavy_query_degenerates_empty_current_state
+    /// — that test's doc says: "when a per-language/per-model gate policy
+    /// lands, flip this assertion to non-empty with the primary held". The
+    /// policy landed as `SemanticConfig::cjk_bm25_arm_gate` (default None =
+    /// the pinned empty state stays bit-for-bit; THIS test pins the opt-in
+    /// flip): with a CJK gate configured, the Chinese-mixed golden queries
+    /// return non-empty results with their primary in the list.
+    ///
+    /// Measured on this corpus under BOTH tokenizers (per-char and jieba):
+    /// the primaries' calibrated BM25 relevance is 0.48 / 0.5357 per-char
+    /// and 0.5667 / 0.61 jieba — every one above the configured 0.4, every
+    /// one below the English-calibrated 0.7 (layer-2 anchor-1 companion
+    /// measurement, see `fusion::BM25_ARM_MIN_RELEVANCE`). With the stub's
+    /// vectors all orthogonal (empty cosine arm) the ONLY thing un-empting
+    /// them is the gate change — nothing else could have.
+    ///
+    /// Deliberately NOT flipped: `incident response steps` — pure English,
+    /// zero CJK characters, so the language gate must not apply to it. Its
+    /// degenerate emptiness (calibrated 0.5667 < 0.7) is the query_best/
+    /// coverage compound mechanism, a different defect the CJK split does
+    /// not touch (layer-2 anchors 2/4 own it); pinned empty here so the
+    /// gate's scope stays honest.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn cjk_bm25_arm_gate_config_rescues_cjk_mixed_queries() {
+        let mut config = crate::config::Config::default();
+        config.semantic.cjk_bm25_arm_gate = Some(0.4);
+        let provider = semantic_harness_with(config, QueryTargetEmbedder::new(&[])).unwrap();
+        for (query, primary) in [
+            ("release 发布流程", "p-release"),
+            ("code review 代码评审 checklist", "p-review"),
+        ] {
+            let results = provider
+                .search_core(query, EVAL_PROJECT, None, &[], None, EVAL_K)
+                .unwrap();
+            assert!(
+                !results.is_empty(),
+                "the configured CJK gate must rescue {query:?}, got empty"
+            );
+            assert!(
+                rank_of(&results, primary).is_some(),
+                "primary {primary} must survive fusion for {query:?}, got {:?}",
+                results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+            );
+        }
+        let english = provider
+            .search_core(
+                "incident response steps",
+                EVAL_PROJECT,
+                None,
+                &[],
+                None,
+                EVAL_K,
+            )
+            .unwrap();
+        assert!(
+            english.is_empty(),
+            "the pure-English query's emptiness is the query_best/coverage compound \
+             mechanism, not the language gate — got {:?}",
+            english.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    // ─── Layer-2 anchor 1: CJK [UNK] rate through the real tokenizer ────
+
+    /// Layer-2 anchor-1 measurement, formalized (2026-12 pilot, re-measured
+    /// through the REAL `tokenizers` crate path). The pilot measured the
+    /// golden-set Chinese text at 75.8–87.5% [UNK] through MiniLM's
+    /// tokenizer; this test pins those numbers so the evidence behind the
+    /// language-aware gate (`fusion::effective_bm25_arm_gate`,
+    /// `SemanticConfig::cjk_bm25_arm_gate`) is reproducible rather than
+    /// folklore: MiniLM's vocabulary holds 265 single-character CJK tokens
+    /// of 30522 (0.87%, mostly Japanese kanji leaked from bert's training
+    /// corpus), so Chinese text turns into [UNK] sequences, every [UNK]
+    /// shares one vector, and mean-pooling makes the Chinese cosine arm a
+    /// high-similarity noise source the 0.25 `min_cosine` floor cannot
+    /// filter.
+    ///
+    /// Two first-principles corrections from the pilot, the reason this
+    /// test has no jieba variant:
+    /// - jieba is IRRELEVANT to [UNK]: all-MiniLM-L6-v2's tokenizer.json is
+    ///   BertNormalizer + BertPreTokenizer + WordPiece — BertPreTokenizer
+    ///   splits every CJK character independently (spaces or not) before
+    ///   WordPiece, so "Chinese text through jieba, then MiniLM" encodes
+    ///   identically to the raw text. jieba shapes the BM25/FTS side only;
+    ///   a "jieba UNK rate" does not exist as a concept.
+    /// - Truncation is IRRELEVANT here: the published tokenizer.json
+    ///   carries a 128-token truncation, but the embed path overrides it
+    ///   to min(max_position_embeddings, 512) = 512 (embedding.rs
+    ///   `from_local`); every measured text sits far below both limits, so
+    ///   the rate is unaffected either way.
+    ///
+    /// Scope: tokenizer.json only (0.45 MB) — no model weights, no 90 MB
+    /// download; the real-model cosine distributions belong to layer-2
+    /// anchor 3. Rate denominator = the text's CJK characters in the
+    /// `is_cjk_character` sense (the same detection the BM25-side language
+    /// gate uses); the pilot's Python WordPiece simulation differs by
+    /// normalizer details only, so the pinned number carries a small window.
+    #[cfg(feature = "semantic")]
+    #[test]
+    #[ignore = "needs the MiniLM tokenizer.json (0.45 MB, no model weights):\n  \
+            mkdir -p ~/.engram/models/all-MiniLM-L6-v2 && curl -L --fail -C - -o \
+            ~/.engram/models/all-MiniLM-L6-v2/tokenizer.json \
+            https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/tokenizer.json\n  \
+            then run: cargo test --locked --features semantic -- --ignored cjk_unk_rate --nocapture"]
+    fn cjk_unk_rate_matches_pilot_numbers() {
+        use tokenizers::Tokenizer;
+
+        let path =
+            crate::mcp::embedding_service::model_dir(&crate::config::SemanticConfig::default())
+                .join("tokenizer.json");
+        let tokenizer = Tokenizer::from_file(&path).unwrap_or_else(|e| {
+            panic!(
+                "load {} first (see the #[ignore] note): {e}",
+                path.display()
+            )
+        });
+        let unk_id = tokenizer
+            .token_to_id("[UNK]")
+            .expect("WordPiece vocab carries [UNK]");
+
+        // (label, text, pilot UNK rate) — texts are the golden rows' REAL
+        // embedding texts (failure = incident + "\n" + root_cause;
+        // procedural = workflow_name + "\n" + steps joined by spaces) and
+        // the pure-Chinese golden queries, exactly the pilot's corpus.
+        const PILOT: &[(&str, &str, f32)] = &[
+            (
+                "f-cjk-lock embedding text",
+                "多进程写入时数据库文件被锁死\n多个进程同时打开同一个数据库文件，写锁互相阻塞",
+                0.811,
+            ),
+            ("query 数据库文件被锁死", "数据库文件被锁死", 0.875),
+            ("query 每天晚上自动备份数据", "每天晚上自动备份数据", 0.800),
+            (
+                "p-cjk-backup embedding text",
+                "每晚维护任务\n备份整个数据库文件 清理过期的查询日志 合并重复的记忆条目",
+                0.758,
+            ),
+        ];
+
+        for (label, text, pilot) in PILOT {
+            let encoding = tokenizer.encode(*text, true).expect("encode golden text");
+            let unk = encoding
+                .get_ids()
+                .iter()
+                .filter(|id| **id == unk_id)
+                .count();
+            let cjk = text
+                .chars()
+                .filter(|c| crate::storage::repository::is_cjk_character(*c))
+                .count();
+            assert!(cjk > 0, "{label}: no CJK characters?!");
+            let rate = unk as f32 / cjk as f32;
+            println!(
+                "{label}: {unk} [UNK] / {cjk} CJK chars = {:.1}% (pilot {:.1}%)",
+                rate * 100.0,
+                pilot * 100.0
+            );
+            // The pilot number came from a Python WordPiece simulation; the
+            // real path may differ by normalizer details — re-pin
+            // consciously if the window breaks (tokenizer/vocab change).
+            assert!(
+                (rate - *pilot).abs() < 0.08,
+                "{label}: UNK rate {rate:.3} drifted from the pilot {pilot:.3} — \
+                 re-measure and re-pin consciously"
+            );
+            // And the qualitative conclusion the decision tree rests on:
+            // every anchor case stays in the HIGH band (>= 50%), which is
+            // what sent the CJK split down the P1 path.
+            assert!(
+                rate >= 0.5,
+                "{label}: UNK rate {rate:.3} left the HIGH band (>= 0.5)"
+            );
+        }
+
+        // Extended corpus: near-pure-Chinese lines from every doc in the
+        // project's docs/ directory, printed as a band (NOT asserted — doc
+        // prose shifts with edits; the golden anchors above carry the
+        // contract). Engineering docs dilute even Chinese lines with English
+        // terms and full-width punctuation (neither is an `is_cjk_character`
+        // char), so 0.6 of WHITESPACE-STRIPPED chars is the practical
+        // "Chinese line" cut — the pilot's prose-sampling step, kept loose.
+        let docs_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs");
+        let mut doc_cjk = 0usize;
+        let mut doc_unk = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&docs_dir) {
+            for entry in entries.filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.extension().is_some_and(|e| e != "md") {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                for line in content.lines() {
+                    let stripped: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+                    let cjk = stripped
+                        .chars()
+                        .filter(|c| crate::storage::repository::is_cjk_character(*c))
+                        .count();
+                    if cjk < 5 || (cjk as f32 / stripped.chars().count() as f32) < 0.6 {
+                        continue;
+                    }
+                    let encoding = tokenizer.encode(&*stripped, true).expect("encode doc line");
+                    let unk = encoding
+                        .get_ids()
+                        .iter()
+                        .filter(|id| **id == unk_id)
+                        .count();
+                    doc_cjk += cjk;
+                    doc_unk += unk;
+                    println!(
+                        "doc line ({} CJK chars): {unk} [UNK] = {:.1}%  «{}»",
+                        cjk,
+                        unk as f32 * 100.0 / cjk as f32,
+                        stripped.chars().take(30).collect::<String>()
+                    );
+                }
+            }
+        }
+        if doc_cjk > 0 {
+            println!(
+                "docs/ aggregate: {doc_unk} [UNK] / {doc_cjk} CJK chars = {:.1}%",
+                doc_unk as f32 * 100.0 / doc_cjk as f32
+            );
+        } else {
+            println!("docs/: no near-pure-Chinese lines found (prose drift) — golden anchors carry the contract");
         }
     }
 }

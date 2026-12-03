@@ -132,6 +132,26 @@ impl EmbeddingService {
         }
     }
 
+    /// Test seam: swap the embedder IN PLACE, keeping the lazy config this
+    /// service was built with. Unlike [`Self::with_embedder`] (which resets
+    /// config to defaults — correct for the fusion-math unit tests), the
+    /// provider-level swap (`DefaultMemoryProvider::swap_embedder_for_test`)
+    /// must preserve it: harness configs set semantic knobs the fusion path
+    /// reads from the lazy config (e.g. `cjk_bm25_arm_gate`), and silently
+    /// resetting them here would make the config-to-fusion chain untestable
+    /// end to end.
+    #[cfg(all(test, feature = "semantic"))]
+    pub(crate) fn swap_embedder_for_test(
+        &mut self,
+        embedder: Box<dyn crate::retrieval::embedding::EmbeddingProvider>,
+    ) {
+        let mut slot = self.embedder.lock().unwrap_or_else(|e| e.into_inner());
+        slot.embedder = Some(std::sync::Arc::from(embedder));
+        // Same never-backoff semantics `with_embedder` gives its stubs: the
+        // stub cannot fail init, so a stale backoff must not keep it hidden.
+        slot.next_retry_at = i64::MAX;
+    }
+
     /// Lazily resolve the embedder: model download + load happens on FIRST
     /// USE, not at server startup — it used to block the MCP initialize
     /// handshake for the whole ~90 MB first-run fetch.
@@ -474,15 +494,21 @@ impl EmbeddingService {
     /// The gates decide WHO gets an arm at all:
     ///
     /// - **BM25-arm gate** (`fusion::bm25_arm_admits`): candidates whose
-    ///   calibrated BM25 relevance is below `fusion::BM25_ARM_MIN_RELEVANCE`
-    ///   do NOT enter the BM25 arm's rank sequence — OR-fallback noise must
-    ///   not claim rank 0 over a perfect semantic match. The fused list is
-    ///   the union of the two arms, so a sub-gate candidate the cosine arm
-    ///   does not rank either is dropped from the results entirely — the
-    ///   measured CJK-mixed-query full-empty cases in the eval golden set are
-    ///   exactly this shape (see `fusion::BM25_ARM_MIN_RELEVANCE` for the
-    ///   measured calibration behind the threshold; a future per-language /
-    ///   per-model gate policy re-decides retention).
+    ///   calibrated BM25 relevance is below the effective gate do NOT enter
+    ///   the BM25 arm's rank sequence — OR-fallback noise must not claim
+    ///   rank 0 over a perfect semantic match. The fused list is the union
+    ///   of the two arms, so a sub-gate candidate the cosine arm does not
+    ///   rank either is dropped from the results entirely — the measured
+    ///   CJK-mixed-query full-empty cases in the eval golden set are exactly
+    ///   this shape (see `fusion::BM25_ARM_MIN_RELEVANCE` for the measured
+    ///   calibration behind the threshold). The effective gate is
+    ///   language-aware since the CJK split (`fusion::effective_bm25_arm_gate`):
+    ///   by default it is `BM25_ARM_MIN_RELEVANCE` for every query — the
+    ///   measured 0.7 is English-calibrated and the Chinese mixed queries
+    ///   drop below it (calibrated 0.43–0.61 measured on both tokenizers) —
+    ///   and only a explicitly configured `SemanticConfig::cjk_bm25_arm_gate`
+    ///   lowers it for CJK-heavy queries, un-empting those cases; the pure
+    ///   BM25 path and unconfigured configs keep the old behavior bit-for-bit.
     /// - **Vector-arm gate** (`min_cosine`): `top_k_cosine` results below
     ///   the configured cosine floor are dropped ONCE here, which covers
     ///   both consumers — the vector ARM ranking (no rank for noise) and
@@ -562,10 +588,21 @@ impl EmbeddingService {
         // BM25 arm gate: sub-threshold candidates stay in the result set
         // (they can still rank via the cosine arm) but never claim a BM25
         // rank — see `fusion::BM25_ARM_MIN_RELEVANCE` for the measured
-        // calibration behind the threshold.
+        // calibration behind the threshold. The effective gate is
+        // language-aware: unchanged (0.7) everywhere unless
+        // `semantic.cjk_bm25_arm_gate` is configured, in which case CJK-heavy
+        // queries (ratio >= `fusion::CJK_GATE_TRIGGER_RATIO`) use it — the
+        // measured 0.7 is English-calibrated and drops every candidate for
+        // the Chinese mixed queries.
+        let bm25_gate = crate::retrieval::fusion::effective_bm25_arm_gate(
+            query,
+            self.lazy_config.cjk_bm25_arm_gate,
+        );
         let bm25_ids: Vec<String> = bm25
             .iter()
-            .filter(|r| crate::retrieval::fusion::bm25_arm_admits(r.relevance_score))
+            .filter(|r| {
+                crate::retrieval::fusion::bm25_arm_admits_with(r.relevance_score, bm25_gate)
+            })
             .map(|r| r.id.clone())
             .collect();
         let mut by_id: HashMap<String, SearchResult> =

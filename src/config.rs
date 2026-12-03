@@ -141,6 +141,9 @@ mod tests {
         assert_eq!(c.top_k, 50);
         assert!(c.model_path.is_none());
         assert!((c.min_cosine - 0.25).abs() < 1e-6);
+        // Language-aware gate knob defaults to None: zero behavior change
+        // until explicitly configured.
+        assert!(c.cjk_bm25_arm_gate.is_none());
     }
 
     #[test]
@@ -155,6 +158,29 @@ mod tests {
             );
             let _ = std::fs::remove_file(&path);
         }
+    }
+
+    /// The CJK gate override is a relevance-like fraction in [0, 1] — same
+    /// bounds and same NaN hazard as `min_cosine` (NaN makes every `>=`
+    /// comparison false, silently emptying the BM25 arm for CJK queries).
+    #[test]
+    fn cjk_bm25_arm_gate_out_of_range_is_rejected() {
+        let dir = std::env::temp_dir();
+        for bad in ["1.5", "-0.1", "nan"] {
+            let path = dir.join("engram_cjk_gate_test.toml");
+            std::fs::write(&path, format!("[semantic]\ncjk_bm25_arm_gate = {bad}\n")).unwrap();
+            assert!(
+                Config::load_from_file(&path).is_err(),
+                "cjk_bm25_arm_gate {bad} must fail validation"
+            );
+            let _ = std::fs::remove_file(&path);
+        }
+        // An in-range value parses and round-trips.
+        let path = dir.join("engram_cjk_gate_ok.toml");
+        std::fs::write(&path, "[semantic]\ncjk_bm25_arm_gate = 0.4\n").unwrap();
+        let loaded = Config::load_from_file(&path).expect("in-range gate must parse");
+        assert!((loaded.semantic.cjk_bm25_arm_gate.unwrap() - 0.4).abs() < 1e-6);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Pin `known_section_keys` to the actual serde field sets: a struct
@@ -384,6 +410,22 @@ pub struct SemanticConfig {
     /// it only if genuinely relevant memories are being dropped.
     #[serde(default = "SemanticConfig::default_min_cosine")]
     pub min_cosine: f32,
+    /// Language-aware override of the semantic fusion's BM25-arm gate for
+    /// CJK-heavy queries (`None` = default = behavior unchanged; this knob
+    /// only takes effect when explicitly set). The measured 0.7 gate
+    /// (`fusion::BM25_ARM_MIN_RELEVANCE`) is calibrated on English queries;
+    /// layer-2 measurement (2026-12, see the constant's doc) showed Chinese
+    /// mixed queries land at calibrated BM25 relevance 0.43–0.61 across
+    /// both tokenizers — every candidate drops below 0.7 and the query
+    /// returns EMPTY. Setting this (e.g. 0.4) applies the lower gate to
+    /// queries whose CJK character ratio reaches
+    /// `fusion::CJK_GATE_TRIGGER_RATIO` (0.1); pure-English queries keep
+    /// 0.7. Deliberately conservative until the Chinese BM25 relevance band
+    /// is measured on CJK-heavy corpora (layer-2 anchor 2): the starting
+    /// value is a guess that un-empties the golden mixed queries, not a
+    /// calibrated threshold — expect to re-tune it after that measurement.
+    #[serde(default)]
+    pub cjk_bm25_arm_gate: Option<f32>,
 }
 
 impl Default for SemanticConfig {
@@ -394,6 +436,7 @@ impl Default for SemanticConfig {
             model_path: None,
             top_k: Self::default_top_k(),
             min_cosine: Self::default_min_cosine(),
+            cjk_bm25_arm_gate: None,
         }
     }
 }
@@ -531,7 +574,14 @@ impl Config {
             ],
             "context" => &["context_window_tokens", "memory_budget_percent"],
             "mcp" => &["worker_threads"],
-            "semantic" => &["enabled", "model_id", "model_path", "top_k", "min_cosine"],
+            "semantic" => &[
+                "enabled",
+                "model_id",
+                "model_path",
+                "top_k",
+                "min_cosine",
+                "cjk_bm25_arm_gate",
+            ],
             "reflection" => &["min_occurrences", "agent_confirm"],
             "security" => &["allowed_roots"],
             "http" => &["enabled", "bind", "auth_token"],
@@ -689,6 +739,16 @@ impl Config {
                 "semantic.min_cosine must be between 0.0 and 1.0, got {}",
                 self.semantic.min_cosine
             );
+        }
+        // Same bounds and same NaN hazard as min_cosine — this one gates a
+        // calibrated relevance fraction, only ever compared with `>=`.
+        if let Some(gate) = self.semantic.cjk_bm25_arm_gate {
+            if !gate.is_finite() || !(0.0..=1.0).contains(&gate) {
+                anyhow::bail!(
+                    "semantic.cjk_bm25_arm_gate must be between 0.0 and 1.0, got {}",
+                    gate
+                );
+            }
         }
         Ok(())
     }

@@ -7,6 +7,8 @@
 
 use std::collections::HashMap;
 
+use crate::storage::repository::is_cjk_character;
+
 /// Reciprocal-rank damping constant, shared by [`rrf_fuse`] and
 /// [`rrf_two_arm`]. 60 is the canonical value from the RRF literature: large
 /// enough that rank differences within the top ~10 stay gentle, small enough
@@ -31,9 +33,9 @@ pub const SINGLE_ARM_CEILING: f32 = 0.7;
 /// when the cosine arm does not rank it either, it is DROPPED from the fused
 /// list entirely: fusion returns the union of the two arms, so a sub-gate
 /// candidate without a cosine rank never reaches the reranker (pinned end to
-/// end by the semantic golden tests in eval.rs). A future per-language /
-/// per-model gate policy must re-decide whether such candidates should be
-/// retained.
+/// end by the semantic golden tests in eval.rs). CJK-heavy queries can
+/// override this via `SemanticConfig::cjk_bm25_arm_gate` — see
+/// [`effective_bm25_arm_gate`].
 ///
 /// Measured calibration (2026-11, eval corpus 28 rows + scale corpus 1120
 /// rows), which is why this is 0.7 and not the 0.4 first sketched for it:
@@ -57,14 +59,86 @@ pub const SINGLE_ARM_CEILING: f32 = 0.7;
 /// fused list outright (the measured CJK-mixed-query full-empty golden cases
 /// are exactly this shape). The pure-BM25 path
 /// never gates: without an embedder there is no fusion and no suppression.
+///
+/// Why 0.7 is ENGLISH-calibrated and what CJK queries actually measure
+/// (layer-2 pilot, 2026-12, tokenizer-only pipeline — see the
+/// `cjk_unk_rate_matches_pilot_numbers` measurement test in eval.rs): the
+/// MiniLM vocabulary holds just 265 single-character CJK tokens of 30522
+/// (0.87%, mostly Japanese kanji leaked from the bert training corpus), so
+/// golden-set Chinese text lands at 75.8–87.5% [UNK] through the real
+/// tokenizer and every [UNK] shares one vector — mean-pooling makes the
+/// Chinese cosine arm a high-similarity noise source the 0.25 min_cosine
+/// floor cannot filter. Two first-principles corrections recorded with that
+/// measurement: jieba pre-segmentation has ZERO effect on MiniLM [UNK]
+/// (BertPreTokenizer splits every CJK character independently before
+/// WordPiece — jieba only shapes the BM25/FTS side), and the tokenizer's
+/// built-in truncation of 128 is overridden to 512 on the embed path
+/// (embedding.rs `from_local`). On the BM25 side the same golden queries
+/// measure calibrated relevance 0.43–0.61 across BOTH tokenizers (per-char
+/// and jieba: `release 发布流程` 0.48/0.5667, `code review 代码评审
+/// checklist` 0.5357/0.61) — the unmatched CJK tokens depress the coverage
+/// factor — so under this 0.7 gate every candidate is dropped and the
+/// queries return EMPTY (pinned by
+/// `semantic_cjk_heavy_query_degenerates_empty_current_state`). The
+/// language-aware override [`effective_bm25_arm_gate`] exists for exactly
+/// that shape; its starting value is deliberately configurable (default
+/// None = this constant everywhere) until the Chinese BM25 relevance band
+/// (layer-2 anchor 2) is measured on CJK-heavy corpora.
 pub const BM25_ARM_MIN_RELEVANCE: f32 = 0.7;
+
+/// Fraction of CJK characters (in the [`is_cjk_character`] sense, i.e.
+/// ideographs, kana, hangul AND CJK punctuation) a query must reach before
+/// [`effective_bm25_arm_gate`] applies the configured CJK override. Simple
+/// proportional detection on purpose: no heavyweight language classifier
+/// until the layer-2 measurements say one is needed. 0.1 is the measured
+/// floor for the golden mixed queries (`release 发布流程` ≈ 0.33, `code
+/// review 代码评审 checklist` ≈ 0.15) while keeping a stray CJK character
+/// in an otherwise-English query (ratio < 0.1) on the English gate. Purely
+/// English queries never reach it — their observed degenerate cases (e.g.
+/// `incident response steps`, calibrated 0.5667 < 0.7 with zero CJK
+/// characters) are the query_best/coverage compound mechanism, a different
+/// defect the language gate deliberately does not touch.
+pub const CJK_GATE_TRIGGER_RATIO: f32 = 0.1;
 
 /// Whether a candidate's calibrated BM25 relevance earns it a rank in the
 /// fusion's BM25 arm (see [`BM25_ARM_MIN_RELEVANCE`] for the measured
 /// rationale). Pure gating policy, split out so the round-7 regression test
 /// can pin the noise/genuine boundary without an embedder.
 pub fn bm25_arm_admits(calibrated_relevance: f32) -> bool {
-    calibrated_relevance >= BM25_ARM_MIN_RELEVANCE
+    bm25_arm_admits_with(calibrated_relevance, BM25_ARM_MIN_RELEVANCE)
+}
+
+/// [`bm25_arm_admits`] against an explicit gate — the language-aware form.
+/// The default gate and a configured CJK gate both funnel through here so
+/// the `>=` boundary semantics cannot drift between the two paths.
+pub fn bm25_arm_admits_with(calibrated_relevance: f32, gate: f32) -> bool {
+    calibrated_relevance >= gate
+}
+
+/// Share of a text's characters that are CJK (see [`is_cjk_character`]).
+/// Empty text is 0.0 by definition (no characters, no CJK dominance).
+pub fn cjk_char_ratio(text: &str) -> f32 {
+    let total = text.chars().count();
+    if total == 0 {
+        return 0.0;
+    }
+    let cjk = text.chars().filter(|c| is_cjk_character(*c)).count();
+    cjk as f32 / total as f32
+}
+
+/// The BM25-arm gate actually in force for a query. Default (`None`
+/// configured — and every query under it) is [`BM25_ARM_MIN_RELEVANCE`],
+/// unchanged behavior; only when a CJK gate is explicitly configured AND
+/// the query's CJK ratio reaches [`CJK_GATE_TRIGGER_RATIO`] does the
+/// configured value apply. Zero behavior change out of the box, opt-in per
+/// config; the starting value should stay conservative until the Chinese
+/// BM25 relevance band (layer-2 anchor 2) is measured — see
+/// [`BM25_ARM_MIN_RELEVANCE`] for the measurement record.
+pub fn effective_bm25_arm_gate(query: &str, cjk_bm25_arm_gate: Option<f32>) -> f32 {
+    match cjk_bm25_arm_gate {
+        Some(gate) if cjk_char_ratio(query) >= CJK_GATE_TRIGGER_RATIO => gate,
+        _ => BM25_ARM_MIN_RELEVANCE,
+    }
 }
 
 /// Fuse multiple ranked lists of ids into one, by RRF: `score(id) = Σ 1/(k + rank)`.
@@ -317,5 +391,101 @@ mod tests {
         assert!(!bm25_arm_admits(0.55), "the round-7 regression noise value");
         assert!(!bm25_arm_admits(0.39), "scale-corpus junk tail");
         assert!(!bm25_arm_admits(0.0));
+    }
+
+    // ─── Language-aware BM25-arm gate (CJK query splitting) ─────────────
+
+    /// CJK ratio detection, pinned on the three shapes the golden set and
+    /// the config knob actually see: pure Chinese (every char CJK), pure
+    /// English (zero CJK), and the mixed golden queries (ratios measured in
+    /// the constants' doc). Also pins the exact-ratio values the trigger
+    /// threshold was sized against.
+    #[test]
+    fn cjk_char_ratio_detects_pure_mixed_and_english() {
+        // Pure Chinese: every character is CJK.
+        assert!((cjk_char_ratio("每天晚上自动备份数据") - 1.0).abs() < 1e-6);
+        // Pure English: no CJK at all.
+        assert!((cjk_char_ratio("incident response steps") - 0.0).abs() < 1e-6);
+        assert_eq!(cjk_char_ratio(""), 0.0);
+        // Mixed golden queries — the measured shapes between the extremes.
+        let release = cjk_char_ratio("release 发布流程");
+        assert!(
+            (release - 4.0 / 12.0).abs() < 1e-6,
+            "4 CJK chars of 12 total, got {release}"
+        );
+        let review = cjk_char_ratio("code review 代码评审 checklist");
+        assert!(
+            (review - 4.0 / 26.0).abs() < 1e-6,
+            "4 CJK chars of 26 total, got {review}"
+        );
+    }
+
+    /// The default is BYTE-FOR-BYTE the old behavior: with no configured
+    /// CJK gate, every query — pure Chinese, mixed, English — uses
+    /// [`BM25_ARM_MIN_RELEVANCE`], so `bm25_arm_admits` and
+    /// `bm25_arm_admits_with(.., default)` agree everywhere.
+    #[test]
+    fn effective_gate_defaults_to_unchanged_for_every_language() {
+        for query in [
+            "每天晚上自动备份数据",
+            "release 发布流程",
+            "incident response steps",
+            "",
+        ] {
+            assert_eq!(
+                effective_bm25_arm_gate(query, None),
+                BM25_ARM_MIN_RELEVANCE,
+                "unconfigured gate must not split by language for {query:?}"
+            );
+        }
+    }
+
+    /// A configured CJK gate applies ONLY to queries whose CJK ratio
+    /// reaches [`CJK_GATE_TRIGGER_RATIO`]: the mixed golden queries (the
+    /// measured degenerate shapes) cross it, a stray CJK character in an
+    /// English query does not, and a CJK gate never leaks onto pure-English
+    /// queries. Also pins the equivalence `Some(BM25_ARM_MIN_RELEVANCE)` ≡
+    /// `None` for CJK queries — the config knob can restate the default.
+    #[test]
+    fn configured_cjk_gate_applies_only_to_cjk_heavy_queries() {
+        let query_mixed = "release 发布流程";
+        let query_english = "incident response steps";
+        let query_lean_cjk = "fix bug"; // zero CJK
+                                        // Mixed query crosses the trigger ratio (4/12 ≈ 0.33 >= 0.1).
+        assert_eq!(
+            effective_bm25_arm_gate(query_mixed, Some(0.4)),
+            0.4,
+            "configured CJK gate must apply to the mixed golden query"
+        );
+        // Pure English and near-English queries keep the measured English
+        // gate even with a CJK override configured.
+        for q in [query_english, query_lean_cjk] {
+            assert_eq!(
+                effective_bm25_arm_gate(q, Some(0.4)),
+                BM25_ARM_MIN_RELEVANCE,
+                "CJK override must not leak onto {q:?}"
+            );
+        }
+        // A stray CJK character in a long English query stays under the
+        // trigger ratio (1 CJK char of 20 = 0.05 < 0.1).
+        assert!(
+            cjk_char_ratio("search the database 数据") < CJK_GATE_TRIGGER_RATIO,
+            "stray-CJK shape must stay on the English gate"
+        );
+        // Restating the measured default through the knob is equivalent.
+        assert_eq!(
+            effective_bm25_arm_gate(query_mixed, Some(BM25_ARM_MIN_RELEVANCE)),
+            effective_bm25_arm_gate(query_mixed, None)
+        );
+    }
+
+    /// The `>=` boundary semantics are shared by both gate paths: a
+    /// candidate exactly AT the gate is admitted, one just below is not —
+    /// whichever gate is in force.
+    #[test]
+    fn bm25_arm_admits_with_shares_boundary_semantics() {
+        assert!(bm25_arm_admits_with(0.48, 0.4), "at the gate (equality)");
+        assert!(!bm25_arm_admits_with(0.3999, 0.4), "just below");
+        assert!(bm25_arm_admits_with(0.5667, 0.7) == bm25_arm_admits(0.5667));
     }
 }
