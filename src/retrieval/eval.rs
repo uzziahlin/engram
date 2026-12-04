@@ -1524,6 +1524,18 @@ mod tests {
         results.iter().position(|r| r.id == id).map(|i| i + 1)
     }
 
+    /// Primary (first) id of an already-ranked result list.
+    #[cfg(feature = "semantic")]
+    fn results_first_id(results: &[crate::retrieval::bm25::SearchResult]) -> Option<&str> {
+        results.first().map(|r| r.id.as_str())
+    }
+
+    /// Ids of an already-ranked result list, in rank order.
+    #[cfg(feature = "semantic")]
+    fn result_ids(results: &[crate::retrieval::bm25::SearchResult]) -> Vec<&str> {
+        results.iter().map(|r| r.id.as_str()).collect()
+    }
+
     // Embedding texts of the corpus rows the semantic cases pivot on — must
     // track seed_corpus's wording (the joins are the models' embedding_text:
     // failure = incident + "\n" + root_cause, episodic = summary + "\n" +
@@ -1945,6 +1957,221 @@ mod tests {
             "the pure-English query's emptiness is the query_best/coverage compound \
              mechanism, not the language gate — got {:?}",
             english.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    // ─── S3-A: the opt-in vector-arm kill switch for pure-Chinese queries ──
+
+    /// The cross-topic noise row used by the S3-A golden tests: a Chinese
+    /// failure memory whose text shares ZERO characters with either
+    /// pure-Chinese golden query (`数据库文件被锁死` / `每天晚上自动备份数据`,
+    /// verbatim sets checked char by char), so it can never hold a BM25 arm
+    /// under either tokenizer — its only possible evidence is the vector
+    /// arm. Registered on the query's stub axis, it reproduces the measured
+    /// inversion shape: vector-only evidence outranking (or displacing) the
+    /// true target.
+    #[cfg(feature = "semantic")]
+    const CJK_NOISE_TEXT: &str = "流水线告警值班轮换安排\n巡检节点状态并同步值班表";
+
+    /// Insert the S3-A noise row as a severity-5 failure: severity 5 gives
+    /// it the max rerank prior (importance 1.0, failure type prior 0.9, and
+    /// a fresh created_at), so — with its vector-only rank-0 relevance tied
+    /// with the target's BM25-only rank-0 — it stably outranks the true
+    /// target on the reranker under ANY plan weights (two prior dimensions
+    /// strictly better, none worse). That makes the knob-off inversion a
+    /// stable assertion rather than a tie-break coin flip.
+    #[cfg(feature = "semantic")]
+    fn insert_cjk_noise_row(provider: &DefaultMemoryProvider) -> String {
+        let noise = provider
+            .create_failure(crate::mcp::server::CreateFailureInput {
+                project_id: EVAL_PROJECT.into(),
+                incident: "流水线告警值班轮换安排".into(),
+                root_cause: "巡检节点状态并同步值班表".into(),
+                fix: "修复动作收敛到值守交接清单".into(),
+                prevention: "以后排班变更走审批记录".into(),
+                severity: 5,
+                tags: vec!["cjk-noise".into()],
+            })
+            .unwrap();
+        noise["id"].as_str().unwrap().to_string()
+    }
+
+    /// S3-A golden, the fuse-side kill switch end to end: with
+    /// `disable_cjk_vector_arm` ON, a pure-Chinese query ranks by the BM25
+    /// arm alone and the measured verbatim inversion DISAPPEARS.
+    ///
+    /// The stub reproduces the measured shape (layer-2, see
+    /// `fusion::CJK_VECTOR_ARM_DISABLE_RATIO` and the
+    /// `corrected_pipeline_chinese_measure_bands` anchor): the verbatim
+    /// golden query `数据库文件被锁死` (the cjk-lock-direct case) scores its
+    /// true target below a cross-topic Chinese document through the vector
+    /// arm. Knob OFF (default config): the noise row rides its vector-only
+    /// rank 0 to the top — the inversion, pinned so the knob-on assertion
+    /// cannot rot into a tautology. Knob ON: the vector arm is skipped
+    /// BEFORE the embed, the noise row (no BM25 arm, zero lexical overlap)
+    /// drops out of the fused list entirely, and the true target holds
+    /// primary rank on its BM25 arm alone.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn disable_cjk_vector_arm_knob_ranks_pure_chinese_by_bm25() {
+        const VERBATIM_QUERY: &str = "数据库文件被锁死";
+        let axes = || QueryTargetEmbedder::new(&[(CJK_NOISE_TEXT, 0), (VERBATIM_QUERY, 0)]);
+
+        // Knob OFF (default config): the measured inversion, on the stub.
+        let provider = semantic_harness(axes()).unwrap();
+        let noise_id = insert_cjk_noise_row(&provider);
+        let results = provider
+            .search_core(VERBATIM_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        let target_rank = rank_of(&results, "f-cjk-lock").unwrap_or_else(|| {
+            panic!(
+                "f-cjk-lock must hold a BM25 arm: {:?}",
+                results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+            )
+        });
+        let noise_rank = rank_of(&results, &noise_id).unwrap_or_else(|| {
+            panic!(
+                "the vector-only noise row must surface: {:?}",
+                results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+            )
+        });
+        assert!(
+            noise_rank < target_rank,
+            "knob off: the cross-topic noise doc must outrank the true target (the measured \
+             verbatim inversion), got noise #{noise_rank} vs target #{target_rank}: {:?}",
+            results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+
+        // Knob ON: the vector arm is skipped — the noise row (BM25-empty)
+        // vanishes and the true target holds primary rank on BM25 alone.
+        let mut knob_on = crate::config::Config::default();
+        knob_on.semantic.disable_cjk_vector_arm = Some(true);
+        let provider_on = semantic_harness_with(knob_on, axes()).unwrap();
+        let noise_id_on = insert_cjk_noise_row(&provider_on);
+        let results_on = provider_on
+            .search_core(VERBATIM_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        assert_eq!(
+            rank_of(&results_on, "f-cjk-lock"),
+            Some(1),
+            "knob on: the true target must hold primary rank on the BM25 arm alone, got {:?}",
+            results_on.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+        assert!(
+            !results_on.iter().any(|r| r.id == noise_id_on),
+            "knob on: the skipped vector arm must not materialize the cross-topic noise row \
+             ({noise_id_on}), got {:?}",
+            results_on.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// S3-A golden, the no-collateral-damage side: mixed queries (CJK ratio
+    /// 0.33, far below the 0.9 trigger) keep the vector arm EVEN with the
+    /// knob on — their rank-0 correctness rides on it (the measured mixed
+    /// signal is the single surviving English token, against a fuse margin
+    /// of 0.0014). The knob-on run must produce the IDENTICAL ranking to
+    /// the default-config run on the same corpus and axes.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn disable_cjk_vector_arm_knob_leaves_mixed_queries_untouched() {
+        const MIXED_QUERY: &str = "release 发布流程";
+        // p-release's embedding text (procedural = workflow_name + "\n" +
+        // steps.join(" ")) — must track seed_corpus.
+        const RELEASE_TEXT: &str = "Release workflow\nRun the full test suite Build the \
+             release binary for all targets Update CHANGELOG and bump the version Tag the \
+             commit and push Let CI publish the release artifacts";
+        let axes = || QueryTargetEmbedder::new(&[(RELEASE_TEXT, 0), (MIXED_QUERY, 0)]);
+
+        let default_provider = semantic_harness(axes()).unwrap();
+        let default_results = default_provider
+            .search_core(MIXED_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+
+        let mut knob_on = crate::config::Config::default();
+        knob_on.semantic.disable_cjk_vector_arm = Some(true);
+        let knob_provider = semantic_harness_with(knob_on, axes()).unwrap();
+        let knob_results = knob_provider
+            .search_core(MIXED_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+
+        assert_eq!(
+            result_ids(&default_results),
+            result_ids(&knob_results),
+            "the mixed query (ratio 0.33 < 0.9) must rank identically with and without the \
+             knob — the vector arm must stay on for it"
+        );
+        assert_eq!(
+            results_first_id(&knob_results),
+            Some("p-release"),
+            "the mixed query's vector rank-0 primary must be intact, got {:?}",
+            result_ids(&knob_results)
+        );
+    }
+
+    /// S3-A golden, the orthogonality composition: with BOTH knobs set
+    /// (`disable_cjk_vector_arm = true` + `cjk_bm25_arm_gate = 0.45`), a
+    /// pure-Chinese query gets BM25-only fusion under the CONFIGURED gate —
+    /// the kill switch removes the vector arm, the gate still rescues the
+    /// measured pure-Chinese target (0.5125 jieba / 0.7400 per-char, both ≥
+    /// 0.45). Each knob does exactly its own job in the combined config.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn disable_cjk_vector_arm_knob_and_cjk_bm25_gate_are_orthogonal() {
+        const BACKUP_QUERY: &str = "每天晚上自动备份数据";
+        let axes = || QueryTargetEmbedder::new(&[(CJK_NOISE_TEXT, 0), (BACKUP_QUERY, 0)]);
+
+        // Gate only (knob off): the gate rescues the target AND the vector
+        // arm still materializes the noise row — both mechanisms visible.
+        let mut gate_only = crate::config::Config::default();
+        gate_only.semantic.cjk_bm25_arm_gate = Some(0.45);
+        let gate_provider = semantic_harness_with(gate_only, axes()).unwrap();
+        let gate_noise_id = insert_cjk_noise_row(&gate_provider);
+        let gate_results = gate_provider
+            .search_core(BACKUP_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        assert!(
+            rank_of(&gate_results, "p-cjk-backup").is_some(),
+            "gate 0.45 must rescue the pure-Chinese target, got {:?}",
+            gate_results
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            rank_of(&gate_results, &gate_noise_id).is_some(),
+            "gate only: the vector arm must still be on (the noise row surfaces), got {:?}",
+            gate_results
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+        );
+
+        // Both knobs: the noise row vanishes (kill switch) while the target
+        // stays rescued (gate still applies to this query).
+        let mut both = crate::config::Config::default();
+        both.semantic.disable_cjk_vector_arm = Some(true);
+        both.semantic.cjk_bm25_arm_gate = Some(0.45);
+        let both_provider = semantic_harness_with(both, axes()).unwrap();
+        let both_noise_id = insert_cjk_noise_row(&both_provider);
+        let both_results = both_provider
+            .search_core(BACKUP_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        assert!(
+            rank_of(&both_results, "p-cjk-backup").is_some(),
+            "both knobs: the configured gate must still rescue the target, got {:?}",
+            both_results
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !both_results.iter().any(|r| r.id == both_noise_id),
+            "both knobs: the kill switch must skip the vector arm (noise row {both_noise_id} \
+             gone), got {:?}",
+            both_results
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>()
         );
     }
 

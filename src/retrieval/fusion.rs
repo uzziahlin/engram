@@ -126,6 +126,49 @@ pub const BM25_ARM_MIN_RELEVANCE: f32 = 0.7;
 /// defect the language gate deliberately does not touch.
 pub const CJK_GATE_TRIGGER_RATIO: f32 = 0.1;
 
+/// Fraction of CJK characters a query must reach before the OPT-IN vector-arm
+/// kill switch (`SemanticConfig::disable_cjk_vector_arm`) skips the vector
+/// arm for that query, fusing on the BM25 arm only. The mirror image of
+/// [`CJK_GATE_TRIGGER_RATIO`] on the other arm — with the OPPOSITE direction,
+/// which is why the two constants cannot be shared: that one is a LOW floor
+/// ("any CJK-heavy query may need the BM25-arm rescue"), this one is a HIGH
+/// purity bar ("only a virtually pure-Chinese query loses the vector arm").
+///
+/// Measured basis (layer-2, 2026-12, 35 pairs through the corrected embed
+/// pipeline, bit-identical across two runs — the pinned numbers live in the
+/// `corrected_pipeline_chinese_measure_bands` anchor test, the full record
+/// in `retrieval::embedding`):
+/// - all 17 measured Chinese unrelated pairs (doc-doc, doc-query,
+///   query-query) score 0.4536-0.6874: the 0.25 `min_cosine` floor cannot
+///   filter a single one of them;
+/// - the Chinese "paraphrase" band [0.5369, 0.9052] overlaps that band
+///   outright, and the score is strictly monotone in SURVIVING-CHARACTER
+///   overlap (three shared characters 0.9052 > one 0.7232 > zero 0.5369) —
+///   the arm measures shared high-frequency characters, not semantics, so
+///   no per-pair threshold can separate unrelated from paraphrase (the
+///   Chinese-specific-`min_cosine` alternative was rejected on this data);
+/// - same-query ranking is INVERTED for verbatim queries: `数据库文件被锁死`
+///   scores its true target 0.7232, BELOW a cross-topic Chinese document's
+///   0.7427;
+/// - cross-language pairs are near-orthogonal (same-topic EN×CN
+///   -0.03–0.13, every one below the floor), so disabling the arm loses no
+///   cross-language recall — there was none to lose.
+///
+/// Why 0.9: the pure-Chinese golden queries measure ratio 1.0 and are
+/// exactly the shape the measurement indicts, while the mixed golden
+/// queries (0.33 / 0.15) MUST NOT trigger — their rank-0 correctness rides
+/// on the arm (the mixed query's vector signal is carried by its single
+/// surviving English token, against a measured fuse margin of only 0.0014),
+/// and the golden mixed cases are pinned separately in eval.rs. 0.9 keeps
+/// every measured non-pure shape on the arm with a wide margin and every
+/// measured pure-Chinese query crosses it; the 0.5-0.9 band is unmeasured,
+/// but also unoccupied by the corpus and common query shapes.
+///
+/// This constant gates NOTHING by itself: [`cjk_vector_arm_disabled`]
+/// applies it only when the config knob is explicitly on, so the default
+/// behavior is bit-for-bit unchanged.
+pub const CJK_VECTOR_ARM_DISABLE_RATIO: f32 = 0.9;
+
 /// Whether a candidate's calibrated BM25 relevance earns it a rank in the
 /// fusion's BM25 arm (see [`BM25_ARM_MIN_RELEVANCE`] for the measured
 /// rationale). Pure gating policy, split out so the round-7 regression test
@@ -165,6 +208,21 @@ pub fn effective_bm25_arm_gate(query: &str, cjk_bm25_arm_gate: Option<f32>) -> f
         Some(gate) if cjk_char_ratio(query) >= CJK_GATE_TRIGGER_RATIO => gate,
         _ => BM25_ARM_MIN_RELEVANCE,
     }
+}
+
+/// Whether the vector arm is disabled for `query` under the S3-A knob
+/// (`SemanticConfig::disable_cjk_vector_arm`; see
+/// [`CJK_VECTOR_ARM_DISABLE_RATIO`] for the measured rationale). Policy
+/// split out as a pure function so the knob/ratio contract is testable
+/// without an embedder, mirroring [`effective_bm25_arm_gate`].
+///
+/// Orthogonality contract: this kills the COSINE arm only. The BM25-arm
+/// gate ([`effective_bm25_arm_gate`]) is evaluated independently and still
+/// applies to a disabled-arm query — a pure-Chinese query can lose its
+/// vector arm while `cjk_bm25_arm_gate` simultaneously rescues its BM25
+/// arm (the measured repair shape: BM25-only fusion, gated at 0.45).
+pub fn cjk_vector_arm_disabled(query: &str, disable_cjk_vector_arm: Option<bool>) -> bool {
+    disable_cjk_vector_arm == Some(true) && cjk_char_ratio(query) >= CJK_VECTOR_ARM_DISABLE_RATIO
 }
 
 /// Fuse multiple ranked lists of ids into one, by RRF: `score(id) = Σ 1/(k + rank)`.
@@ -517,5 +575,62 @@ mod tests {
         assert!(bm25_arm_admits_with(0.48, 0.4), "at the gate (equality)");
         assert!(!bm25_arm_admits_with(0.3999, 0.4), "just below");
         assert!(bm25_arm_admits_with(0.5667, 0.7) == bm25_arm_admits(0.5667));
+    }
+
+    // ─── S3-A: opt-in vector-arm disable for pure-Chinese queries ────────
+
+    /// The knob/ratio contract of [`cjk_vector_arm_disabled`]: the arm is
+    /// only ever skipped when the config knob is EXPLICITLY on AND the
+    /// query is near-pure Chinese (ratio ≥
+    /// [`CJK_VECTOR_ARM_DISABLE_RATIO`]). Every default or explicitly-off
+    /// config keeps the arm for every language; a configured knob must
+    /// still keep the arm for the mixed golden queries (0.33 / 0.15 —
+    /// their rank-0 correctness rides on it) and for English, and must
+    /// trigger on the pure-Chinese golden queries (ratio 1.0 — the
+    /// measured inversion shapes).
+    #[test]
+    fn cjk_vector_arm_disabled_matches_knob_and_ratio_contract() {
+        // Unconfigured and explicitly-off configs: no query ever loses the
+        // arm — zero behavior change out of the box.
+        for knob in [None, Some(false)] {
+            for query in [
+                "数据库文件被锁死",
+                "每天晚上自动备份数据",
+                "release 发布流程",
+                "incident response steps",
+                "",
+            ] {
+                assert!(
+                    !cjk_vector_arm_disabled(query, knob),
+                    "knob {knob:?} must never disable the arm for {query:?}"
+                );
+            }
+        }
+        // Configured: the pure-Chinese golden queries (ratio 1.0) trigger.
+        for query in ["数据库文件被锁死", "每天晚上自动备份数据"] {
+            assert!(
+                cjk_vector_arm_disabled(query, Some(true)),
+                "the measured pure-Chinese inversion shape {query:?} must lose the arm"
+            );
+        }
+        // ...while the mixed golden queries and English keep it. Their CJK
+        // ratios are pinned exactly by
+        // cjk_char_ratio_detects_pure_mixed_and_english above.
+        for query in [
+            "release 发布流程",
+            "code review 代码评审 checklist",
+            "incident response steps",
+            "",
+        ] {
+            assert!(
+                !cjk_vector_arm_disabled(query, Some(true)),
+                "the configured knob must not touch {query:?} — mixed queries ride on the arm"
+            );
+        }
+        // Some(false) is an explicit restatement of the default.
+        assert_eq!(
+            cjk_vector_arm_disabled("数据库文件被锁死", Some(false)),
+            cjk_vector_arm_disabled("数据库文件被锁死", None)
+        );
     }
 }

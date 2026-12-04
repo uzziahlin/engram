@@ -144,6 +144,8 @@ mod tests {
         // Language-aware gate knob defaults to None: zero behavior change
         // until explicitly configured.
         assert!(c.cjk_bm25_arm_gate.is_none());
+        // S3-A vector-arm kill switch defaults to None for the same reason.
+        assert!(c.disable_cjk_vector_arm.is_none());
     }
 
     #[test]
@@ -436,6 +438,29 @@ pub struct SemanticConfig {
     /// re-measure on CJK-heavy corpora before tightening.
     #[serde(default)]
     pub cjk_bm25_arm_gate: Option<f32>,
+    /// S3-A opt-in kill switch for the semantic fusion's VECTOR arm on
+    /// pure-Chinese queries (`None` = default = behavior unchanged;
+    /// `Some(true)` enables the split; `Some(false)` is an explicit off,
+    /// identical to `None`). When enabled, a query whose CJK character
+    /// ratio reaches `fusion::CJK_VECTOR_ARM_DISABLE_RATIO` (0.9 —
+    /// near-pure Chinese only) skips the vector arm entirely and falls
+    /// back to the BM25 arm's ranking: the measured Chinese cosine bands
+    /// make the arm pure noise for such queries (all 17 measured
+    /// unrelated pairs 0.4536–0.6874, paraphrase band overlapping with no
+    /// separating threshold, verbatim queries ranked inverted — see the
+    /// constant's doc and `retrieval::embedding` for the full record).
+    /// Mixed queries keep the vector arm: their rank-0 correctness rides
+    /// on surviving English tokens.
+    ///
+    /// Orthogonal to `cjk_bm25_arm_gate`, and the two can be set
+    /// together — that combination is the measured repair shape for
+    /// pure-Chinese queries: BM25-only fusion, gated. With only this knob
+    /// set, a pure-Chinese query still sees the default 0.7 BM25 gate
+    /// (`fusion::BM25_ARM_MIN_RELEVANCE`): candidates whose calibrated
+    /// relevance clears it keep the arm, everything else drops out of the
+    /// fused list.
+    #[serde(default)]
+    pub disable_cjk_vector_arm: Option<bool>,
 }
 
 impl Default for SemanticConfig {
@@ -447,6 +472,7 @@ impl Default for SemanticConfig {
             top_k: Self::default_top_k(),
             min_cosine: Self::default_min_cosine(),
             cjk_bm25_arm_gate: None,
+            disable_cjk_vector_arm: None,
         }
     }
 }
@@ -591,6 +617,7 @@ impl Config {
                 "top_k",
                 "min_cosine",
                 "cjk_bm25_arm_gate",
+                "disable_cjk_vector_arm",
             ],
             "reflection" => &["min_occurrences", "agent_confirm"],
             "security" => &["allowed_roots"],

@@ -5,6 +5,21 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0] - 2026-12-04
+
+> **S3-A: opt-in kill switch for the Chinese semantic vector arm** — full-panorama cosine measurement (35 unique pairs, two runs digit-for-digit) proved that on the corrected pipeline, Chinese embeddings are semantically meaningless: 17 unrelated-pair cosines ALL fall in [0.4536, 0.6874] (the 0.25 floor catches none), the Chinese paraphrase band [0.5369, 0.9052] overlaps the unrelated band with no separation point, and scores are driven by shared surviving ultra-common characters (three-char overlap 0.9052 > one-char 0.7232 > zero 0.5369, strictly monotonic) — plus a same-query rank inversion (verbatim target 0.7232 < cross-topic doc 0.7427). Disabling the vector arm for pure-Chinese queries is data-proven lossless: BM25-only ranking on the golden corpus is correct and rescue via `cjk_bm25_arm_gate` continues to work.
+
+### Added
+- **`[semantic] disable_cjk_vector_arm` (optional, default unset = behavior unchanged)**: when set, queries with CJK char ratio ≥ 0.9 (`fusion::CJK_VECTOR_ARM_DISABLE_RATIO` — opposite direction from the BM25 gate's 0.1, independent constant with its own measurement doc) **skip the vector arm entirely** — the short-circuit fires before the embed (no model forward, no cosine rank, no vector-only materialization), and the query falls through to pure-BM25 fusion; `cjk_bm25_arm_gate` (0.45) still applies and the two knobs are orthogonal (combination semantics pinned by golden test T3: BM25-only fusion under the configured gate).
+- **Chinese cosine-band anchor tests** (`#[ignore]`, real model path — model already local): 17 unrelated-pair band [0.4536, 0.6874], paraphrase anchor 0.9052, true-target 0.7232, cross-lingual near-orthogonal pairs, English anchors regression (0.0787/0.3687) — all digit-for-digit against the measurement report, two runs identical.
+
+### Changed
+- `embedding.rs` module doc precision fix: the earlier "0.5369 < 0.5925" was a **cross-pair** comparison; the real same-query rank inversion case is the verbatim query (0.7232 < 0.7427). Full panorama band table recorded.
+- Design-truth notes: `cjk_char_ratio` implementation and the 0.9 trigger are new; the 0.5–0.9 trigger band has no golden-corpus samples (conservative — 0.9 does not depend on the unsampled band).
+
+### Compatibility
+- Default `None` = behavior bit-for-bit unchanged (all 7 existing semantic golden tests untouched, pinned by T2 mixed-query bitwise-identical assertion); the knob is additive and orthogonal to `cjk_bm25_arm_gate`.
+
 ## [0.10.1] - 2026-12-03
 
 > **P0 embedding-pipeline fix** — the released tokenizer carries `padding: Fixed 128` which engram never overrode, and `forward` ran without an attention mask, so mean pooling averaged all 128 positions **including [PAD]**. Every pairing's cosine was squashed into 0.62–0.91, making `min_cosine` 0.25 effectively inert. This release restores the design priors. **⚠️ After upgrading, run `engram reindex`** — existing vector caches were produced by the old pipeline and are semantically stale (model_id intentionally unchanged; see notes).

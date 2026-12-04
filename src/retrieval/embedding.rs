@@ -16,14 +16,37 @@
 //! high-noise hit per query. Corrected, the English bands return to design
 //! priors: unrelated ≈ 0.08, paraphrase ≈ 0.37.
 //!
-//! Known residual limit (NOT fixable by floors/gates — needs a language
-//! split, tracked separately): through this same corrected pipeline Chinese
-//! text is still [UNK]-dominated (76-88% of tokens; every [UNK] shares one
-//! vector), so Chinese unrelated pairs score 0.59-0.61 and a golden Chinese
-//! query ranks its true target (cosine 0.5369) BELOW an unrelated Chinese
-//! sentence (0.5925) — MiniLM's semantic ranking fails on Chinese, and the
-//! Chinese cosine arm must be disabled/degraded at the query level rather
-//! than re-tuned.
+//! Known residual limit (NOT fixable by floors/gates — the mitigation IS the
+//! query-level language split, S3-A: `SemanticConfig::disable_cjk_vector_arm`
+//! together with `retrieval::fusion::CJK_VECTOR_ARM_DISABLE_RATIO`): through
+//! this same corrected pipeline Chinese text is still [UNK]-dominated (70-88%
+//! of tokens; every [UNK] shares one vector, the survivors are high-frequency
+//! function characters), and the measured bands make the Chinese cosine arm
+//! pure noise rather than a degradable signal (2026-12 layer-2 measurement,
+//! 35 pairs, bit-identical across two runs — pinned by
+//! `corrected_pipeline_chinese_measure_bands` below):
+//! - ALL 17 measured Chinese unrelated pairs — doc-doc, doc-query,
+//!   query-query — score 0.4536-0.6874: the 0.25 `min_cosine` floor cannot
+//!   filter a single one of them;
+//! - the score is strictly monotone in SURVIVING-CHARACTER overlap, not
+//!   semantics: the paraphrase pair sharing three characters (同/一/文)
+//!   measures 0.9052, the verbatim pair sharing one 0.7232, the
+//!   zero-overlap paraphrase pair 0.5369 — so the "paraphrase" band
+//!   [0.5369, 0.9052] overlaps the unrelated band outright and NO per-pair
+//!   threshold can separate them (a Chinese-specific `min_cosine` is dead
+//!   on this data);
+//! - same-query ranking is INVERTED for verbatim queries: `数据库文件被锁死`
+//!   scores its true target 0.7232, BELOW a cross-topic Chinese document's
+//!   0.7427 — the arm does not carry ranking semantics for Chinese;
+//! - cross-language pairs are near-orthogonal (same-topic EN×CN
+//!   -0.03–0.13, every one below the floor), so the arm contributes no
+//!   cross-language recall at all.
+//!
+//! (Correction of an earlier wording here: it cited "0.5369 below 0.5925" as
+//! the ranking failure, but those two numbers come from DIFFERENT query
+//! pairs — the zero-overlap backup paraphrase vs the lock-doc×unrelated pair
+//! — so that was a cross-pair comparison, not a ranking inversion. The
+//! same-query inversion above is the real measured case.)
 
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -249,6 +272,180 @@ mod tests {
             "the paraphrase/unrelated separation must have recovered \
              (measured 0.29 corrected vs ~0.14 under the broken pipeline), \
              got {paraphrase} - {unrelated}"
+        );
+    }
+
+    /// The 2026-12 layer-2 Chinese measurement, pinned (the S3-A evidence
+    /// base). Real model, real embed path; the texts are the golden-corpus
+    /// shapes verbatim — the two Chinese docs' embedding texts (failure =
+    /// incident + "\n" + root_cause, episodic = summary + "\n" + content),
+    /// the three Chinese golden queries — plus the three same-domain
+    /// engineering sentences from the measurement itself and two English
+    /// docs as the cross-language control. Measured band table
+    /// (bit-identical across two runs and across build profiles):
+    /// - 17 Chinese unrelated pairs (doc-doc, doc-query, query-query):
+    ///   0.4536-0.6874 — EVERY one above the 0.25 `min_cosine` floor, so
+    ///   the floor filters no Chinese noise at all;
+    /// - "paraphrase" band [0.5369, 0.9052], strictly monotone in
+    ///   surviving-character overlap (同/一/文 → 0.9052, one char → 0.7232,
+    ///   zero chars → 0.5369) and OVERLAPPING the unrelated band — no
+    ///   per-pair threshold separates them;
+    /// - same-query inversion: q_verbatim's true target 0.7232 < the
+    ///   cross-topic Chinese doc 0.7427;
+    /// - cross-language pairs near-orthogonal (-0.03 / 0.13).
+    ///
+    /// These numbers are the rationale for
+    /// `SemanticConfig::disable_cjk_vector_arm` +
+    /// `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`; if a future model/tokenizer
+    /// change moves the bands, this fails loudly instead of letting the
+    /// S3-A decision rot into folklore.
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn corrected_pipeline_chinese_measure_bands() {
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join(".engram/models/all-MiniLM-L6-v2");
+        ensure_model("sentence-transformers/all-MiniLM-L6-v2", &dir).unwrap();
+        let e =
+            CandleBertEmbedder::from_local(&dir, "sentence-transformers/all-MiniLM-L6-v2").unwrap();
+        const CJK_LOCK: &str =
+            "多进程写入时数据库文件被锁死\n多个进程同时打开同一个数据库文件，写锁互相阻塞";
+        const CJK_BACKUP: &str =
+            "每晚维护任务\n备份整个数据库文件 清理过期的查询日志 合并重复的记忆条目";
+        const Q_VERBATIM: &str = "数据库文件被锁死";
+        const Q_PARA: &str = "多个进程并发写同一个数据库文件";
+        const Q_BACKUP: &str = "每天晚上自动备份数据";
+        const UNREL_1: &str = "构建脚本把静态检查和单测分开跑，提交前必须全部通过";
+        const UNREL_2: &str = "代码合并之前必须通过所有自动化测试和人工审查环节";
+        const UNREL_3: &str = "部署流水线每天凌晨自动构建镜像并推送到内部仓库";
+        const EN_WAL: &str = "The database file and its WAL kept growing without bound over months of use\nArchived rows kept their FTS and embedding payload; WAL was never checkpointed";
+        const EN_NIGHTLY: &str = "Nightly maintenance pass\nBack up the database Prune the query log past retention Consolidate duplicate memories Checkpoint the WAL";
+
+        let v = e
+            .embed(&[
+                CJK_LOCK, CJK_BACKUP, Q_VERBATIM, Q_PARA, Q_BACKUP, UNREL_1, UNREL_2, UNREL_3,
+                EN_WAL, EN_NIGHTLY,
+            ])
+            .unwrap();
+        // Already L2-normalized by embed → the dot product IS the cosine.
+        let cosine =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() };
+        let (lock, backup, verbatim, para, q_backup, u1, u2, u3, wal, nightly) = (
+            &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9],
+        );
+
+        // ── The 17 measured Chinese unrelated pairs: every one ABOVE the
+        // 0.25 floor and inside one narrow cluster ("unrelated ≈ 0.6" is
+        // the shared-[UNK]-vector artifact, not semantics).
+        let unrelated: [(&str, f32); 17] = [
+            ("lock×u1", cosine(lock, u1)),
+            ("lock×u2", cosine(lock, u2)),
+            ("lock×u3", cosine(lock, u3)),
+            ("backup-doc×u1", cosine(backup, u1)),
+            ("backup-doc×u2", cosine(backup, u2)),
+            ("backup-doc×u3", cosine(backup, u3)),
+            ("u1×u2", cosine(u1, u2)),
+            ("lock×backup-doc", cosine(lock, backup)),
+            ("verbatim×u1", cosine(verbatim, u1)),
+            ("verbatim×u2", cosine(verbatim, u2)),
+            ("verbatim×u3", cosine(verbatim, u3)),
+            ("para×u1", cosine(para, u1)),
+            ("para×u2", cosine(para, u2)),
+            ("para×u3", cosine(para, u3)),
+            ("q-backup×u1", cosine(q_backup, u1)),
+            ("q-backup×u2", cosine(q_backup, u2)),
+            ("q-backup×u3", cosine(q_backup, u3)),
+        ];
+        let mut max_unrel = f32::MIN;
+        for (label, c) in unrelated {
+            println!("unrelated {label}: {c:.4}");
+            assert!(
+                c >= 0.40,
+                "unrelated pair {label} = {c:.4} must sit WELL above the 0.25 min_cosine \
+                 floor (measured band 0.4536-0.6874): a lower score means the shared-UNK \
+                 artifact vanished — re-derive the floor and the S3-A decision"
+            );
+            assert!(
+                c <= 0.72,
+                "unrelated pair {label} = {c:.4} must stay inside the measured narrow \
+                 cluster (measured max 0.6874): a higher score would make the floor even \
+                 more powerless than measured — re-derive the S3-A decision"
+            );
+            max_unrel = max_unrel.max(c);
+        }
+        // Point anchor inside the band (the B1 measurement the module docs
+        // and the fusion constants cite).
+        let b1 = cosine(lock, u1);
+        println!(
+            "chinese unrelated band: [0.4536, {max_unrel:.4}] measured, anchor lock×u1 \
+             {b1:.4} (measured 0.5925)"
+        );
+        assert!(
+            (0.55..=0.65).contains(&b1),
+            "the lock×unrelated anchor measured 0.5925, got {b1:.4}"
+        );
+
+        // ── The "paraphrase" band, strictly monotone in surviving-character
+        // overlap: three shared chars (同/一/文) > one char (文) > zero
+        // chars. The scores rank CHARACTER OVERLAP, not semantics.
+        let para_three = cosine(lock, para); // 0.9052 measured
+        let true_target = cosine(lock, verbatim); // 0.7232 measured
+        let para_zero = cosine(backup, q_backup); // 0.5369 measured
+        println!(
+            "paraphrase bands: three-overlap {para_three:.4}, one-overlap {true_target:.4}, \
+             zero-overlap {para_zero:.4} (measured 0.9052 / 0.7232 / 0.5369)"
+        );
+        assert!(
+            para_three >= 0.85,
+            "the three-overlap paraphrase pair measured 0.9052 — a near-perfect score \
+             produced by a [UNK]-artifact arm, got {para_three:.4}"
+        );
+        assert!(
+            (0.50..=0.58).contains(&para_zero),
+            "the zero-overlap paraphrase pair measured 0.5369 — a TRUE paraphrase scoring \
+             inside the unrelated band, got {para_zero:.4}"
+        );
+        assert!(
+            para_three > true_target && true_target > para_zero,
+            "scores must be strictly monotone in surviving-character overlap \
+             (measured 0.9052 > 0.7232 > 0.5369), got {para_three:.4} / {true_target:.4} / \
+             {para_zero:.4}"
+        );
+        assert!(
+            para_zero < max_unrel,
+            "the zero-overlap paraphrase ({para_zero:.4}) must land INSIDE the unrelated \
+             band (max {max_unrel:.4}): the bands overlap, so no per-pair threshold can \
+             separate them — the reason the Chinese-specific-`min_cosine` alternative \
+             was rejected"
+        );
+
+        // ── The same-query inversion: q_verbatim's true target (the lock
+        // doc) scores BELOW the cross-topic backup doc. Same query, two
+        // documents — the arm does not carry ranking semantics here. (An
+        // earlier wording of the module docs cited 0.5369 < 0.5925 as "the"
+        // inversion; those numbers come from different query pairs. THIS is
+        // the real same-query case.)
+        let cross_topic = cosine(verbatim, backup);
+        println!(
+            "verbatim inversion: cross-topic {cross_topic:.4} > true target {true_target:.4} \
+             (measured 0.7427 > 0.7232)"
+        );
+        assert!(
+            cross_topic > true_target,
+            "the verbatim inversion must hold (measured: true target 0.7232 < cross-topic \
+             doc 0.7427), got cross-topic {cross_topic:.4} vs true target {true_target:.4}"
+        );
+
+        // ── Cross-language orthogonality: same-topic EN×CN pairs sit near
+        // zero, far below the floor — the arm contributes no cross-language
+        // recall, so disabling it for Chinese queries loses nothing.
+        let d1 = cosine(lock, wal); // same topic (DB failure): -0.0323
+        let d2 = cosine(q_backup, nightly); // same topic (backup): 0.1322
+        println!("cross-language: lock×wal {d1:.4}, backup×nightly {d2:.4}");
+        assert!(
+            d1 <= 0.15 && d2 <= 0.15,
+            "same-topic cross-language pairs must stay near-orthogonal (measured -0.0323 / \
+             0.1322, all below the 0.25 floor), got {d1:.4} / {d2:.4}"
         );
     }
 }

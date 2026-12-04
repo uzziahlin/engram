@@ -516,6 +516,15 @@ impl EmbeddingService {
     ///   back into the result set). Without a floor MiniLM's noise floor
     ///   made every query "match" ~top_k documents and a zero-hit query
     ///   return filler (round-7 P1-2).
+    /// - **Vector-arm kill switch** (`SemanticConfig::disable_cjk_vector_arm`,
+    ///   opt-in): a near-pure-Chinese query (ratio >=
+    ///   `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`) skips the vector arm
+    ///   ENTIRELY — the embed is bypassed, no cosine ranks are computed,
+    ///   and nothing is materialized from the arm; the query ranks by the
+    ///   BM25 arm alone, under the same BM25-arm gate as any other query
+    ///   (the two knobs are orthogonal and compose). Default configs never
+    ///   take this path; see `fusion::CJK_VECTOR_ARM_DISABLE_RATIO` for
+    ///   the measured rationale.
     ///
     /// Rationale for rank-based fusion over the older
     /// `max(normalized_bm25, cosine)`: cosine's noise floor sits exactly
@@ -546,13 +555,36 @@ impl EmbeddingService {
         let Some(embedder) = self.embedder() else {
             return Ok(bm25);
         };
-        let query_vec = match embedder.embed(&[query]) {
-            Ok(mut v) if !v.is_empty() => v.remove(0),
-            Ok(_) => return Ok(bm25),
-            Err(err) => {
-                // Degradation must be observable, not a silent BM25-only path.
-                tracing::warn!("semantic query embed failed, BM25-only fallback: {err}");
-                return Ok(bm25);
+
+        // S3-A (opt-in, `SemanticConfig::disable_cjk_vector_arm`): a
+        // near-pure-Chinese query (ratio >= `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`)
+        // skips the vector arm entirely — the measured Chinese cosine bands
+        // make the arm pure noise for such queries (see the constant's doc
+        // for the record). The decision happens BEFORE the embed: the query
+        // vector would never be read, so the forward pass is bypassed too.
+        // ORTHOGONALITY: the BM25-arm gate below is untouched — with
+        // `cjk_bm25_arm_gate` also configured it still applies to this query
+        // (BM25-only fusion, gated); mixed queries keep the arm.
+        let cjk_vector_arm_skipped = crate::retrieval::fusion::cjk_vector_arm_disabled(
+            query,
+            self.lazy_config.disable_cjk_vector_arm,
+        );
+
+        let query_vec = if cjk_vector_arm_skipped {
+            tracing::info!(
+                "vector arm skipped for pure-Chinese query (semantic.disable_cjk_vector_arm): \
+                 fusing on the BM25 arm only"
+            );
+            Vec::new()
+        } else {
+            match embedder.embed(&[query]) {
+                Ok(mut v) if !v.is_empty() => v.remove(0),
+                Ok(_) => return Ok(bm25),
+                Err(err) => {
+                    // Degradation must be observable, not a silent BM25-only path.
+                    tracing::warn!("semantic query embed failed, BM25-only fallback: {err}");
+                    return Ok(bm25);
+                }
             }
         };
 
@@ -578,12 +610,22 @@ impl EmbeddingService {
         // arm ranking AND the vector-only materialization below both see
         // only candidates the embedder actually vouches for.
         let min_cosine = self.lazy_config.min_cosine;
-        let mut cosine_ranked = crate::retrieval::vector::top_k_cosine(
-            &query_vec,
-            loaded.iter().map(|(id, _, v)| (id.as_str(), v.as_slice())),
-            top_k,
-        );
-        cosine_ranked.retain(|(_, score)| *score >= min_cosine);
+        let cosine_ranked = if cjk_vector_arm_skipped {
+            // The skipped arm contributes no ranks and nothing to
+            // materialize; everything below (the BM25-arm gate, the union
+            // of the arms, the RRF rescoring) runs unchanged on an empty
+            // vector list — the same shape the all-orthogonal golden tests
+            // already pin.
+            Vec::new()
+        } else {
+            let mut ranked = crate::retrieval::vector::top_k_cosine(
+                &query_vec,
+                loaded.iter().map(|(id, _, v)| (id.as_str(), v.as_slice())),
+                top_k,
+            );
+            ranked.retain(|(_, score)| *score >= min_cosine);
+            ranked
+        };
 
         // BM25 arm gate: sub-threshold candidates stay in the result set
         // (they can still rank via the cosine arm) but never claim a BM25
