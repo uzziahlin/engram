@@ -5,71 +5,82 @@
 //! safetensors (fetched once into `~/.engram/models/` or user-provided), so
 //! inference is fully offline after the first run.
 //!
-//! 2026-12 P0 correction (measured, see the `corrected_pipeline_english_anchor_bands`
-//! test): the published `tokenizer.json` for MiniLM-style models ships a
-//! built-in `padding: Fixed 128`, which `from_local` now overrides to
-//! `None`, and `embed` feeds the real attention mask to `forward()` instead
-//! of candle's implicit all-ones default. Before that fix every encode was
-//! padded to exactly 128 ids, so [PAD] both attended AND averaged into each
-//! vector — all pairs' cosines collapsed into 0.62-0.91, the 0.25
-//! `min_cosine` floor never fired, and the semantic arm served one
-//! high-noise hit per query. Corrected, the English bands return to design
-//! priors: unrelated ≈ 0.08, paraphrase ≈ 0.37.
+//! 2026-12 P0 correction (measured on the pre-P2 MiniLM default, see the
+//! `corrected_pipeline_english_anchor_bands` test): the published
+//! `tokenizer.json` for MiniLM-style models ships a built-in
+//! `padding: Fixed 128`, which `from_local` now overrides to `None`, and
+//! `embed` feeds the real attention mask to `forward()` instead of candle's
+//! implicit all-ones default. Before that fix every encode was padded to
+//! exactly 128 ids, so [PAD] both attended AND averaged into each vector —
+//! all pairs' cosines collapsed into 0.62-0.91, the 0.25 `min_cosine` floor
+//! never fired, and the semantic arm served one high-noise hit per query.
+//! Corrected, the English bands returned to design priors (MiniLM: unrelated
+//! ≈ 0.08, paraphrase ≈ 0.37).
 //!
-//! Known residual limit (NOT fixable by floors/gates — the mitigation IS the
-//! query-level language split, S3-A: `SemanticConfig::disable_cjk_vector_arm`
-//! together with `retrieval::fusion::CJK_VECTOR_ARM_DISABLE_RATIO`): through
-//! this same corrected pipeline Chinese text is still [UNK]-dominated (70-88%
-//! of tokens; every [UNK] shares one vector, the survivors are high-frequency
-//! function characters), and the measured bands make the Chinese cosine arm
-//! pure noise rather than a degradable signal (2026-12 layer-2 measurement,
-//! 35 pairs, bit-identical across two runs — pinned by
-//! `corrected_pipeline_chinese_measure_bands` below):
-//! - ALL 17 measured Chinese unrelated pairs — doc-doc, doc-query,
-//!   query-query — score 0.4536-0.6874: the 0.25 `min_cosine` floor cannot
-//!   filter a single one of them;
-//! - the score is strictly monotone in SURVIVING-CHARACTER overlap, not
-//!   semantics: the paraphrase pair sharing three characters (同/一/文)
-//!   measures 0.9052, the verbatim pair sharing one 0.7232, the
-//!   zero-overlap paraphrase pair 0.5369 — so the "paraphrase" band
-//!   [0.5369, 0.9052] overlaps the unrelated band outright and NO per-pair
-//!   threshold can separate them (a Chinese-specific `min_cosine` is dead
-//!   on this data);
-//! - same-query ranking is INVERTED for verbatim queries: `数据库文件被锁死`
-//!   scores its true target 0.7232, BELOW a cross-topic Chinese document's
-//!   0.7427 — the arm does not carry ranking semantics for Chinese;
-//! - cross-language pairs are near-orthogonal (same-topic EN×CN
-//!   -0.03–0.13, every one below the floor), so the arm contributes no
-//!   cross-language recall at all.
+//! 2026-12 P2 model switch: the default model is now
+//! paraphrase-multilingual-MiniLM-L12-v2 (XLM-R vocabulary, 250037 tokens,
+//! dim 384 unchanged), replacing all-MiniLM-L6-v2. MiniLM's 30522-token
+//! vocabulary held only 265 single-character CJK tokens, so Chinese text
+//! encoded 75.8-87.5% [UNK], every [UNK] shared one vector, and the Chinese
+//! cosine arm was pure noise rather than a degradable signal (2026-12
+//! layer-2 measurement, 35 pairs, bit-identical across two runs: all 17
+//! unrelated pairs 0.4536-0.6874 above the floor, the "paraphrase" band
+//! [0.5369, 0.9052] strictly monotone in surviving-character overlap rather
+//! than semantics, same-query verbatim ranking inverted 0.7232 < 0.7427,
+//! cross-language pairs near-orthogonal -0.03-0.13 — the record that drove
+//! the S3-A `disable_cjk_vector_arm` knob, preserved in
+//! `retrieval::fusion::CJK_VECTOR_ARM_DISABLE_RATIO`'s doc). The
+//! multilingual vocabulary eliminates the root cause: [UNK] rate 0% on the
+//! same texts (pinned by `cjk_unk_rate_multilingual_zero` in
+//! `retrieval::eval`), and the re-measured bands carry real signal (pinned
+//! by `corrected_pipeline_chinese_measure_bands` below):
+//! - query-level Chinese unrelated pairs 5/6 BELOW the 0.25 `min_cosine`
+//!   floor (-0.0587-0.2397; the sixth, 0.4485, shares nightly-auto time
+//!   semantics with its "unrelated" partner — a genuine near-neighbor);
+//! - Chinese paraphrase anchors land in a real signal band 0.7242-0.7667,
+//!   separated from query-level noise by ≈ 0.48, and the same-query
+//!   verbatim inversion is FIXED (true target 0.7467 > cross-topic 0.4347);
+//! - same-topic cross-language pairs became strongly non-orthogonal
+//!   (0.5479 / 0.4887): cross-language recall now exists where MiniLM had
+//!   none;
+//! - English anchors improved (unrelated 0.1273 < 0.15, paraphrase 0.5373,
+//!   separation 0.29 → 0.41).
 //!
-//! (Correction of an earlier wording here: it cited "0.5369 below 0.5925" as
-//! the ranking failure, but those two numbers come from DIFFERENT query
-//! pairs — the zero-overlap backup paraphrase vs the lock-doc×unrelated pair
-//! — so that was a cross-pair comparison, not a ranking inversion. The
-//! same-query inversion above is the real measured case.)
+//! Residual, known and accepted for now: doc-level Chinese unrelated pairs
+//! span 0.17-0.34 and sit partially above the 0.25 floor — the same
+//! looseness the English doc-level pairs always had. Floor/gate
+//! recalibration and the S3-A knob default re-decision are the P2 follow-up
+//! slice (the knob stays opt-in with `None` = default until then).
 //!
 //! Truncation victim surface (N1, refined 2026-12 — this documents WHY the
 //! truncation below is observable only through a warning, not through scores):
 //! `from_local` truncates at `max_position_embeddings.min(512)` — exactly 512
-//! for MiniLM — and the tokenizer's tokenize-time early-exit makes everything
-//! past that cap invisible to the model: the embedding of a text cut to its
-//! first 512 tokens is BIT-IDENTICAL to the embedding of the full text
-//! (measured on a 781-token Chinese ops manual; 269 of 781 tokens, 34%,
-//! dropped — all from the tail). The measured victim surface:
+//! for both the MiniLM and the multilingual model — and the tokenizer's
+//! tokenize-time early-exit makes everything past that cap invisible to the
+//! model: the embedding of a text cut to its first 512 tokens is
+//! BIT-IDENTICAL to the embedding of the full text (measured on a 781-token
+//! Chinese ops manual; 269 of 781 tokens, 34%, dropped — all from the tail).
+//! The measured victim surface (MiniLM-era numbers; the mechanism is
+//! model-independent, the multilingual re-measure is pending):
 //! - English/mixed long documents: the vector arm loses the tail topic —
 //!   the measured English tail-topic cosine fell 0.3482 (full text) →
 //!   0.3169 (truncated). `embed` warns with the exact dropped-token count
 //!   when this happens (one warn per truncated text; each memory is
 //!   embedded once per write, so this cannot flood).
-//! - Pure-Chinese long documents: NO measurable end-to-end damage — BM25/FTS
-//!   index the full text regardless of the vector cap, and the Chinese
-//!   cosine arm is [UNK]-noise anyway: a Chinese tail section embedded
-//!   ALONE scores 0.1822 against its own topic query, below the 0.25
-//!   `min_cosine` floor — the truncation loss is unobservable in the cosine
-//!   channel because there was no Chinese signal there to lose.
+//! - Pure-Chinese long documents: under MiniLM there was NO measurable
+//!   end-to-end damage — BM25/FTS index the full text regardless of the
+//!   vector cap, and a Chinese tail section embedded ALONE scored 0.1822
+//!   against its own topic query, below the 0.25 floor: the truncation loss
+//!   was unobservable in the cosine channel because there was no Chinese
+//!   signal there to lose. Under the multilingual model the Chinese arm
+//!   DOES carry signal (the P2 bands above), so tail truncation of
+//!   pure-Chinese documents is now a live victim surface pending
+//!   re-measurement — the truncation warning fires for both languages
+//!   either way.
 //!
-//! So the mitigation is observability for the English/mixed surface, not
-//! chunking (chunking is deferred to the multilingual-model era, P2).
+//! So the mitigation remains observability (the dropped-token warning), not
+//! chunking — chunking stays deferred, and re-deriving chunk boundaries
+//! against the multilingual bands is part of the P2 follow-up slice.
 
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -304,10 +315,17 @@ mod tests {
     fn embeds_and_normalizes() {
         let dir = dirs::home_dir()
             .unwrap()
-            .join(".engram/models/all-MiniLM-L6-v2");
-        ensure_model("sentence-transformers/all-MiniLM-L6-v2", &dir).unwrap();
-        let e =
-            CandleBertEmbedder::from_local(&dir, "sentence-transformers/all-MiniLM-L6-v2").unwrap();
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
         let v = e.embed(&["hello world"]).unwrap();
         assert_eq!(v[0].len(), e.dim());
         let norm: f32 = v[0].iter().map(|x| x * x).sum::<f32>().sqrt();
@@ -317,16 +335,20 @@ mod tests {
         );
     }
 
-    /// The 2026-12 P0 correction anchor, measured against the REAL model
-    /// (all-MiniLM-L6-v2, 90 MB, cached in `~/.engram/models/`). With the
-    /// corrected pipeline — padding disabled in `from_local`, real attention
-    /// mask into `forward`, mean over valid tokens only — the English design
-    /// priors that the `min_cosine = 0.25` floor was sized against hold
-    /// again:
-    /// - unrelated pair ≈ 0.0787 (well under the floor; the broken pipeline
-    ///   measured 0.62+, which is why every query got top_k noise hits);
-    /// - paraphrase pair ≈ 0.3687 (above the floor, so real paraphrase
-    ///   matches survive it; broken pipeline 0.76).
+    /// The 2026-12 P0 correction anchor, re-pinned for the P2 default model
+    /// (paraphrase-multilingual-MiniLM-L12-v2, 470 MB, cached in
+    /// `~/.engram/models/`). With the corrected pipeline — padding disabled
+    /// in `from_local`, real attention mask into `forward`, mean over valid
+    /// tokens only — the English design priors that the `min_cosine = 0.25`
+    /// floor is sized against hold, and hold BETTER than the MiniLM-era
+    /// measurements:
+    /// - unrelated pair ≈ 0.1273 (well under the floor; MiniLM measured
+    ///   0.0787; the broken pipeline measured 0.62+, which is why every
+    ///   query got top_k noise hits);
+    /// - paraphrase pair ≈ 0.5373 (above the floor, so real paraphrase
+    ///   matches survive it; MiniLM 0.3687, broken pipeline 0.76);
+    /// - separation ≈ 0.41 (MiniLM 0.29) — the P2 switch improved the
+    ///   English side rather than degrading it.
     ///
     /// The texts are the golden-corpus shapes: `f-wal-growth`'s embedding
     /// text (failure = incident + "\n" + root_cause), the
@@ -339,10 +361,17 @@ mod tests {
     fn corrected_pipeline_english_anchor_bands() {
         let dir = dirs::home_dir()
             .unwrap()
-            .join(".engram/models/all-MiniLM-L6-v2");
-        ensure_model("sentence-transformers/all-MiniLM-L6-v2", &dir).unwrap();
-        let e =
-            CandleBertEmbedder::from_local(&dir, "sentence-transformers/all-MiniLM-L6-v2").unwrap();
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
         const WAL_GROWTH: &str = "The database file and its WAL kept growing without bound over months of use\nArchived rows kept their FTS and embedding payload; WAL was never checkpointed";
         const PARAPHRASE: &str = "database growing maintenance cleanup";
         const UNRELATED: &str =
@@ -354,60 +383,81 @@ mod tests {
         let unrelated = cosine(&v[0], &v[2]);
         let paraphrase = cosine(&v[0], &v[1]);
         println!(
-            "corrected-pipeline anchors: unrelated {unrelated:.4} (measured 0.0787), \
-             paraphrase {paraphrase:.4} (measured 0.3687)"
+            "corrected-pipeline anchors: unrelated {unrelated:.4} (measured 0.1273), \
+             paraphrase {paraphrase:.4} (measured 0.5373)"
         );
         assert!(
             unrelated < 0.15,
             "unrelated pair must sit well under the 0.25 min_cosine floor \
-             (measured 0.0787 on the corrected pipeline), got {unrelated}"
+             (measured 0.1273 on the P2 multilingual model; MiniLM was 0.0787), \
+             got {unrelated}"
         );
         assert!(
             paraphrase > 0.30,
             "paraphrase pair must clear the 0.25 min_cosine floor \
-             (measured 0.3687 on the corrected pipeline), got {paraphrase}"
+             (measured 0.5373 on the P2 multilingual model; MiniLM was 0.3687), \
+             got {paraphrase}"
         );
         assert!(
             paraphrase - unrelated > 0.15,
-            "the paraphrase/unrelated separation must have recovered \
-             (measured 0.29 corrected vs ~0.14 under the broken pipeline), \
+            "the paraphrase/unrelated separation must hold \
+             (measured 0.41 on the P2 multilingual model vs 0.29 on MiniLM), \
              got {paraphrase} - {unrelated}"
         );
     }
 
-    /// The 2026-12 layer-2 Chinese measurement, pinned (the S3-A evidence
-    /// base). Real model, real embed path; the texts are the golden-corpus
-    /// shapes verbatim — the two Chinese docs' embedding texts (failure =
-    /// incident + "\n" + root_cause, episodic = summary + "\n" + content),
-    /// the three Chinese golden queries — plus the three same-domain
-    /// engineering sentences from the measurement itself and two English
-    /// docs as the cross-language control. Measured band table
-    /// (bit-identical across two runs and across build profiles):
-    /// - 17 Chinese unrelated pairs (doc-doc, doc-query, query-query):
-    ///   0.4536-0.6874 — EVERY one above the 0.25 `min_cosine` floor, so
-    ///   the floor filters no Chinese noise at all;
-    /// - "paraphrase" band [0.5369, 0.9052], strictly monotone in
-    ///   surviving-character overlap (同/一/文 → 0.9052, one char → 0.7232,
-    ///   zero chars → 0.5369) and OVERLAPPING the unrelated band — no
-    ///   per-pair threshold separates them;
-    /// - same-query inversion: q_verbatim's true target 0.7232 < the
-    ///   cross-topic Chinese doc 0.7427;
-    /// - cross-language pairs near-orthogonal (-0.03 / 0.13).
+    /// The 2026-12 P2 multilingual re-measurement, pinned (replaces the
+    /// S3-A-era MiniLM bands, whose full [UNK]-noise record lives in
+    /// `retrieval::fusion::CJK_VECTOR_ARM_DISABLE_RATIO`'s doc). Real model,
+    /// real embed path; the texts are the golden-corpus shapes verbatim —
+    /// the two Chinese docs' embedding texts (failure = incident + "\n" +
+    /// root_cause, episodic = summary + "\n" + content), the three Chinese
+    /// golden queries — plus the three same-domain engineering sentences
+    /// from the measurement itself and two English docs as the
+    /// cross-language control. Measured band table (bit-identical across two
+    /// runs; the P2 harness record is the reference):
+    /// - the 17 Chinese unrelated pairs split into THREE groups on the
+    ///   multilingual model: 5/6 query-level true-unrelated pairs BELOW the
+    ///   0.25 `min_cosine` floor (-0.0587-0.2397) — the floor now filters
+    ///   Chinese query-level noise; doc-level true-unrelated pairs
+    ///   0.1661-0.3456, partially ABOVE the floor (same looseness as the
+    ///   English doc-level pairs; ranking still separates them from
+    ///   paraphrase ≥ 0.72 — recalibration is the P2 follow-up slice); and
+    ///   4 same-domain semantic near-neighbors 0.4218-0.6628 (u1×u2
+    ///   same-domain CI/test sentences, lock×backup-doc same-domain ops,
+    ///   q-backup×u3 shared nightly-auto time semantics, para×u1 the one
+    ///   doc-level outlier) — expected on a healthy model, not noise;
+    /// - Chinese paraphrase anchors in a REAL signal band: three-overlap
+    ///   0.7667 / true-target 0.7467 / zero-overlap 0.7242 (MiniLM's
+    ///   [UNK]-artifact band was 0.5369-0.9052, with the zero-overlap
+    ///   paraphrase INSIDE its unrelated cluster);
+    /// - same-query inversion FIXED: q_verbatim's true target 0.7467 > the
+    ///   cross-topic Chinese doc 0.4347 (MiniLM had it inverted 0.7232 <
+    ///   0.7427);
+    /// - cross-language same-topic pairs strongly non-orthogonal: lock×wal
+    ///   0.5479, backup×nightly 0.4887 (MiniLM: -0.03 / 0.13) —
+    ///   cross-language recall now EXISTS.
     ///
-    /// These numbers are the rationale for
-    /// `SemanticConfig::disable_cjk_vector_arm` +
-    /// `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`; if a future model/tokenizer
-    /// change moves the bands, this fails loudly instead of letting the
-    /// S3-A decision rot into folklore.
+    /// These numbers are the evidence base for the P2 recalibration slice
+    /// (min_cosine / gates / the S3-A knob default re-decision); if a future
+    /// model/tokenizer change moves the bands, this fails loudly instead of
+    /// letting the recalibration rot into folklore.
     #[test]
     #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
     fn corrected_pipeline_chinese_measure_bands() {
         let dir = dirs::home_dir()
             .unwrap()
-            .join(".engram/models/all-MiniLM-L6-v2");
-        ensure_model("sentence-transformers/all-MiniLM-L6-v2", &dir).unwrap();
-        let e =
-            CandleBertEmbedder::from_local(&dir, "sentence-transformers/all-MiniLM-L6-v2").unwrap();
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
         const CJK_LOCK: &str =
             "多进程写入时数据库文件被锁死\n多个进程同时打开同一个数据库文件，写锁互相阻塞";
         const CJK_BACKUP: &str =
@@ -434,118 +484,136 @@ mod tests {
             &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9],
         );
 
-        // ── The 17 measured Chinese unrelated pairs: every one ABOVE the
-        // 0.25 floor and inside one narrow cluster ("unrelated ≈ 0.6" is
-        // the shared-[UNK]-vector artifact, not semantics).
-        let unrelated: [(&str, f32); 17] = [
+        // ── Query-level true-unrelated pairs: 5 of 6 BELOW the 0.25 floor
+        // (the floor's working domain on the multilingual model). The sixth
+        // (q-backup×u3) is the known nightly-auto near-neighbor, pinned with
+        // the near-domain group below.
+        let query_unrelated: [(&str, f32); 5] = [
+            ("verbatim×u1", cosine(verbatim, u1)),
+            ("verbatim×u2", cosine(verbatim, u2)),
+            ("verbatim×u3", cosine(verbatim, u3)),
+            ("q-backup×u1", cosine(q_backup, u1)),
+            ("q-backup×u2", cosine(q_backup, u2)),
+        ];
+        let mut max_query_unrel = f32::MIN;
+        for (label, c) in query_unrelated {
+            println!("query-level unrelated {label}: {c:.4}");
+            assert!(
+                c < 0.25,
+                "query-level unrelated pair {label} = {c:.4} must sit UNDER the 0.25 \
+                 min_cosine floor (measured band -0.0587-0.2397): a higher score means \
+                 the multilingual query-level band drifted — re-derive the floor"
+            );
+            max_query_unrel = max_query_unrel.max(c);
+        }
+
+        // ── Doc-level true-unrelated pairs: 0.1661-0.3456, partially above
+        // the 0.25 floor (the known partial-PASS: same looseness as the
+        // English doc-level pairs; top_k ranking still separates them from
+        // the ≥ 0.72 paraphrase band).
+        let doc_unrelated: [(&str, f32); 8] = [
             ("lock×u1", cosine(lock, u1)),
             ("lock×u2", cosine(lock, u2)),
             ("lock×u3", cosine(lock, u3)),
             ("backup-doc×u1", cosine(backup, u1)),
             ("backup-doc×u2", cosine(backup, u2)),
             ("backup-doc×u3", cosine(backup, u3)),
-            ("u1×u2", cosine(u1, u2)),
-            ("lock×backup-doc", cosine(lock, backup)),
-            ("verbatim×u1", cosine(verbatim, u1)),
-            ("verbatim×u2", cosine(verbatim, u2)),
-            ("verbatim×u3", cosine(verbatim, u3)),
-            ("para×u1", cosine(para, u1)),
             ("para×u2", cosine(para, u2)),
             ("para×u3", cosine(para, u3)),
-            ("q-backup×u1", cosine(q_backup, u1)),
-            ("q-backup×u2", cosine(q_backup, u2)),
-            ("q-backup×u3", cosine(q_backup, u3)),
         ];
-        let mut max_unrel = f32::MIN;
-        for (label, c) in unrelated {
-            println!("unrelated {label}: {c:.4}");
+        for (label, c) in doc_unrelated {
+            println!("doc-level unrelated {label}: {c:.4}");
             assert!(
-                c >= 0.40,
-                "unrelated pair {label} = {c:.4} must sit WELL above the 0.25 min_cosine \
-                 floor (measured band 0.4536-0.6874): a lower score means the shared-UNK \
-                 artifact vanished — re-derive the floor and the S3-A decision"
+                (0.15..=0.40).contains(&c),
+                "doc-level unrelated pair {label} = {c:.4} left the measured band \
+                 0.1661-0.3456 — re-derive the doc-level part of the recalibration slice"
             );
-            assert!(
-                c <= 0.72,
-                "unrelated pair {label} = {c:.4} must stay inside the measured narrow \
-                 cluster (measured max 0.6874): a higher score would make the floor even \
-                 more powerless than measured — re-derive the S3-A decision"
-            );
-            max_unrel = max_unrel.max(c);
         }
-        // Point anchor inside the band (the B1 measurement the module docs
-        // and the fusion constants cite).
+        // Point anchor inside the doc-level band (the old MiniLM anchor
+        // lock×u1 0.5925 re-measures at 0.3113).
         let b1 = cosine(lock, u1);
-        println!(
-            "chinese unrelated band: [0.4536, {max_unrel:.4}] measured, anchor lock×u1 \
-             {b1:.4} (measured 0.5925)"
-        );
+        println!("doc-level anchor lock×u1 {b1:.4} (measured 0.3113)");
         assert!(
-            (0.55..=0.65).contains(&b1),
-            "the lock×unrelated anchor measured 0.5925, got {b1:.4}"
+            (0.26..=0.36).contains(&b1),
+            "the lock×unrelated anchor measured 0.3113, got {b1:.4}"
         );
 
-        // ── The "paraphrase" band, strictly monotone in surviving-character
-        // overlap: three shared chars (同/一/文) > one char (文) > zero
-        // chars. The scores rank CHARACTER OVERLAP, not semantics.
-        let para_three = cosine(lock, para); // 0.9052 measured
-        let true_target = cosine(lock, verbatim); // 0.7232 measured
-        let para_zero = cosine(backup, q_backup); // 0.5369 measured
+        // ── Same-domain semantic near-neighbors: expectedly HIGH on a model
+        // whose scores track semantics (each pair shares a genuine topic or
+        // time semantics), pinned per-pair so a drift in either direction is
+        // loud.
+        let near_domain: [(&str, f32, f32, f32); 4] = [
+            ("u1×u2", cosine(u1, u2), 0.60, 0.72), // measured 0.6628
+            ("lock×backup-doc", cosine(lock, backup), 0.47, 0.58), // measured 0.5255
+            ("q-backup×u3", cosine(q_backup, u3), 0.39, 0.51), // measured 0.4485
+            ("para×u1", cosine(para, u1), 0.36, 0.48), // measured 0.4218
+        ];
+        for (label, c, lo, hi) in near_domain {
+            println!("near-domain {label}: {c:.4}");
+            assert!(
+                (lo..=hi).contains(&c),
+                "near-domain pair {label} = {c:.4} left its measured window \
+                 ({lo}-{hi}) — re-derive the unrelated-band grouping"
+            );
+        }
+
+        // ── The paraphrase band: a REAL signal band now. MiniLM's
+        // [UNK]-artifact band was 0.5369-0.9052, strictly monotone in
+        // surviving-character overlap and overlapping its unrelated cluster;
+        // the multilingual model scores all three anchors in one tight
+        // semantic band regardless of character overlap.
+        let para_three = cosine(lock, para); // 0.7667 measured
+        let true_target = cosine(lock, verbatim); // 0.7467 measured
+        let para_zero = cosine(backup, q_backup); // 0.7242 measured
         println!(
             "paraphrase bands: three-overlap {para_three:.4}, one-overlap {true_target:.4}, \
-             zero-overlap {para_zero:.4} (measured 0.9052 / 0.7232 / 0.5369)"
+             zero-overlap {para_zero:.4} (measured 0.7667 / 0.7467 / 0.7242)"
         );
+        for (label, c) in [
+            ("three-overlap", para_three),
+            ("true-target", true_target),
+            ("zero-overlap", para_zero),
+        ] {
+            assert!(
+                (0.70..=0.82).contains(&c),
+                "the {label} paraphrase anchor = {c:.4} left the measured signal band \
+                 0.7242-0.7667: below 0.70 loses the floor's headroom, above 0.82 hints \
+                 at a returning pseudo-similarity artifact — re-derive the bands"
+            );
+        }
         assert!(
-            para_three >= 0.85,
-            "the three-overlap paraphrase pair measured 0.9052 — a near-perfect score \
-             produced by a [UNK]-artifact arm, got {para_three:.4}"
-        );
-        assert!(
-            (0.50..=0.58).contains(&para_zero),
-            "the zero-overlap paraphrase pair measured 0.5369 — a TRUE paraphrase scoring \
-             inside the unrelated band, got {para_zero:.4}"
-        );
-        assert!(
-            para_three > true_target && true_target > para_zero,
-            "scores must be strictly monotone in surviving-character overlap \
-             (measured 0.9052 > 0.7232 > 0.5369), got {para_three:.4} / {true_target:.4} / \
-             {para_zero:.4}"
-        );
-        assert!(
-            para_zero < max_unrel,
-            "the zero-overlap paraphrase ({para_zero:.4}) must land INSIDE the unrelated \
-             band (max {max_unrel:.4}): the bands overlap, so no per-pair threshold can \
-             separate them — the reason the Chinese-specific-`min_cosine` alternative \
-             was rejected"
+            para_zero - max_query_unrel > 0.30,
+            "the true paraphrase band must separate from query-level noise (measured \
+             0.7242 - 0.2397 = 0.4845; conservatively 0.2757 including the near-neighbor \
+             pair), got {para_zero:.4} - {max_query_unrel:.4}"
         );
 
-        // ── The same-query inversion: q_verbatim's true target (the lock
-        // doc) scores BELOW the cross-topic backup doc. Same query, two
-        // documents — the arm does not carry ranking semantics here. (An
-        // earlier wording of the module docs cited 0.5369 < 0.5925 as "the"
-        // inversion; those numbers come from different query pairs. THIS is
-        // the real same-query case.)
+        // ── Same-query ranking: the MiniLM-era verbatim inversion is FIXED —
+        // the true target scores ABOVE the cross-topic doc through the vector
+        // arm. This is the anchor the S3-A knob default re-decision stands on.
         let cross_topic = cosine(verbatim, backup);
         println!(
-            "verbatim inversion: cross-topic {cross_topic:.4} > true target {true_target:.4} \
-             (measured 0.7427 > 0.7232)"
+            "verbatim ranking: true target {true_target:.4} > cross-topic {cross_topic:.4} \
+             (measured 0.7467 > 0.4347; MiniLM had it inverted 0.7232 < 0.7427)"
         );
         assert!(
-            cross_topic > true_target,
-            "the verbatim inversion must hold (measured: true target 0.7232 < cross-topic \
-             doc 0.7427), got cross-topic {cross_topic:.4} vs true target {true_target:.4}"
+            true_target > cross_topic,
+            "the verbatim ranking must stay FIXED (measured: true target 0.7467 > \
+             cross-topic doc 0.4347 on the multilingual model), got true target \
+             {true_target:.4} vs cross-topic {cross_topic:.4}"
         );
 
-        // ── Cross-language orthogonality: same-topic EN×CN pairs sit near
-        // zero, far below the floor — the arm contributes no cross-language
-        // recall, so disabling it for Chinese queries loses nothing.
-        let d1 = cosine(lock, wal); // same topic (DB failure): -0.0323
-        let d2 = cosine(q_backup, nightly); // same topic (backup): 0.1322
+        // ── Cross-language recall: same-topic EN×CN pairs are strongly
+        // non-orthogonal (MiniLM had them near-orthogonal below the floor) —
+        // the arm now contributes cross-language recall.
+        let d1 = cosine(lock, wal); // same topic (DB failure): 0.5479
+        let d2 = cosine(q_backup, nightly); // same topic (backup): 0.4887
         println!("cross-language: lock×wal {d1:.4}, backup×nightly {d2:.4}");
         assert!(
-            d1 <= 0.15 && d2 <= 0.15,
-            "same-topic cross-language pairs must stay near-orthogonal (measured -0.0323 / \
-             0.1322, all below the 0.25 floor), got {d1:.4} / {d2:.4}"
+            d1 >= 0.40 && d2 >= 0.40,
+            "same-topic cross-language pairs must be strongly non-orthogonal (measured \
+             0.5479 / 0.4887 — a NEW capability the MiniLM arm did not have), got \
+             {d1:.4} / {d2:.4}"
         );
     }
 
@@ -565,10 +633,17 @@ mod tests {
     fn truncation_dropped_token_accounting() {
         let dir = dirs::home_dir()
             .unwrap()
-            .join(".engram/models/all-MiniLM-L6-v2");
-        ensure_model("sentence-transformers/all-MiniLM-L6-v2", &dir).unwrap();
-        let e =
-            CandleBertEmbedder::from_local(&dir, "sentence-transformers/all-MiniLM-L6-v2").unwrap();
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
         let long = "The database file was locked by a concurrent writer and the WAL kept growing \
                     without bound during the nightly checkpoint window\n\
                     Every night the maintenance job backs up the whole database file and prunes \

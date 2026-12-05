@@ -62,20 +62,24 @@ pub const SINGLE_ARM_CEILING: f32 = 0.7;
 ///
 /// Why 0.7 is ENGLISH-calibrated and what CJK queries actually measure
 /// (layer-2 pilot, 2026-12, tokenizer-only pipeline — see the
-/// `cjk_unk_rate_matches_pilot_numbers` measurement test in eval.rs): the
-/// MiniLM vocabulary holds just 265 single-character CJK tokens of 30522
-/// (0.87%, mostly Japanese kanji leaked from the bert training corpus), so
-/// golden-set Chinese text lands at 75.8–87.5% [UNK] through the real
-/// tokenizer and every [UNK] shares one vector — mean-pooling makes the
-/// Chinese cosine arm a high-similarity noise source the 0.25 min_cosine
-/// floor cannot filter. Two first-principles corrections recorded with that
-/// measurement: jieba pre-segmentation has ZERO effect on MiniLM [UNK]
-/// (BertPreTokenizer splits every CJK character independently before
-/// WordPiece — jieba only shapes the BM25/FTS side), and the tokenizer's
-/// built-in truncation of 128 is overridden to 512 on the embed path
-/// (embedding.rs `from_local`). On the BM25 side the same golden queries
-/// measure calibrated relevance 0.43–0.61 across BOTH tokenizers (per-char
-/// and jieba: `release 发布流程` 0.48/0.5667, `code review 代码评审
+/// `cjk_unk_rate_multilingual_zero` measurement test in eval.rs): on the
+/// pre-P2 MiniLM default the vocabulary held just 265 single-character CJK
+/// tokens of 30522 (0.87%, mostly Japanese kanji leaked from the bert
+/// training corpus), so golden-set Chinese text landed at 75.8–87.5% [UNK]
+/// through the real tokenizer and every [UNK] shared one vector —
+/// mean-pooling made the Chinese cosine arm a high-similarity noise source
+/// the 0.25 min_cosine floor could not filter. (The P2 switch to
+/// paraphrase-multilingual-MiniLM-L12-v2 eliminated that root cause — 0%
+/// [UNK] on the same texts — and its re-measured cosine bands are the input
+/// for the pending vector-arm re-decision on
+/// [`CJK_VECTOR_ARM_DISABLE_RATIO`]; the BM25-side numbers below are
+/// model-independent and unaffected.) Two first-principles corrections
+/// recorded with that measurement: jieba pre-segmentation has ZERO effect
+/// on the embedder's tokens (jieba only shapes the BM25/FTS side), and the
+/// tokenizer's built-in truncation of 128 is overridden to 512 on the embed
+/// path (embedding.rs `from_local`). On the BM25 side the same golden
+/// queries measure calibrated relevance 0.43–0.61 across BOTH tokenizers
+/// (per-char and jieba: `release 发布流程` 0.48/0.5667, `code review 代码评审
 /// checklist` 0.5357/0.61) — the unmatched CJK tokens depress the coverage
 /// factor — so under this 0.7 gate every candidate is dropped and the
 /// queries return EMPTY (pinned by
@@ -134,25 +138,38 @@ pub const CJK_GATE_TRIGGER_RATIO: f32 = 0.1;
 /// ("any CJK-heavy query may need the BM25-arm rescue"), this one is a HIGH
 /// purity bar ("only a virtually pure-Chinese query loses the vector arm").
 ///
-/// Measured basis (layer-2, 2026-12, 35 pairs through the corrected embed
-/// pipeline, bit-identical across two runs — the pinned numbers live in the
-/// `corrected_pipeline_chinese_measure_bands` anchor test, the full record
-/// in `retrieval::embedding`):
+/// Measured basis (layer-2, 2026-12, through the corrected embed pipeline —
+/// the pinned numbers live in the `corrected_pipeline_chinese_measure_bands`
+/// anchor test, the full record in `retrieval::embedding`). The indictment
+/// below was measured on the PRE-P2 MiniLM default, where the Chinese
+/// cosine arm was pure [UNK]-noise; it is kept as the record of WHY the
+/// knob exists:
 /// - all 17 measured Chinese unrelated pairs (doc-doc, doc-query,
-///   query-query) score 0.4536-0.6874: the 0.25 `min_cosine` floor cannot
-///   filter a single one of them;
-/// - the Chinese "paraphrase" band [0.5369, 0.9052] overlaps that band
-///   outright, and the score is strictly monotone in SURVIVING-CHARACTER
+///   query-query) scored 0.4536-0.6874: the 0.25 `min_cosine` floor could
+///   not filter a single one of them;
+/// - the Chinese "paraphrase" band [0.5369, 0.9052] overlapped that band
+///   outright, and the score was strictly monotone in SURVIVING-CHARACTER
 ///   overlap (three shared characters 0.9052 > one 0.7232 > zero 0.5369) —
-///   the arm measures shared high-frequency characters, not semantics, so
-///   no per-pair threshold can separate unrelated from paraphrase (the
+///   the arm measured shared high-frequency characters, not semantics, so
+///   no per-pair threshold could separate unrelated from paraphrase (the
 ///   Chinese-specific-`min_cosine` alternative was rejected on this data);
-/// - same-query ranking is INVERTED for verbatim queries: `数据库文件被锁死`
-///   scores its true target 0.7232, BELOW a cross-topic Chinese document's
+/// - same-query ranking was INVERTED for verbatim queries: `数据库文件被锁死`
+///   scored its true target 0.7232, BELOW a cross-topic Chinese document's
 ///   0.7427;
-/// - cross-language pairs are near-orthogonal (same-topic EN×CN
-///   -0.03–0.13, every one below the floor), so disabling the arm loses no
+/// - cross-language pairs were near-orthogonal (same-topic EN×CN
+///   -0.03–0.13, every one below the floor), so disabling the arm lost no
 ///   cross-language recall — there was none to lose.
+///
+/// P2 status (2026-12): the default model switched to
+/// paraphrase-multilingual-MiniLM-L12-v2, which restores a real Chinese
+/// signal band — query-level unrelated 5/6 below the floor (-0.0587-0.2397),
+/// paraphrase 0.7242-0.7667, the verbatim inversion FIXED (0.7467 >
+/// 0.4347), cross-language pairs strongly non-orthogonal (0.5479 /
+/// 0.4887); only the doc-level unrelated band (0.17-0.34) still sits
+/// partially above the floor (all pinned by the anchor test). The knob
+/// therefore stays OPT-IN with `None` = default (bit-for-bit unchanged),
+/// and its default value is re-decided by the P2 gate-recalibration slice
+/// against the new bands.
 ///
 /// Why 0.9: the pure-Chinese golden queries measure ratio 1.0 and are
 /// exactly the shape the measurement indicts, while the mixed golden

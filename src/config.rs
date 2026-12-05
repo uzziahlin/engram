@@ -134,10 +134,13 @@ mod tests {
     }
 
     #[test]
-    fn semantic_defaults_off_with_minilm() {
+    fn semantic_defaults_off_with_multilingual_model() {
         let c = SemanticConfig::default();
         assert!(!c.enabled);
-        assert_eq!(c.model_id, "sentence-transformers/all-MiniLM-L6-v2");
+        assert_eq!(
+            c.model_id,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+        );
         assert_eq!(c.top_k, 50);
         assert!(c.model_path.is_none());
         assert!((c.min_cosine - 0.25).abs() < 1e-6);
@@ -405,15 +408,22 @@ pub struct SemanticConfig {
     pub top_k: usize,
     /// Cosine floor for the vector arm: candidates below it never enter the
     /// vector ranking nor get materialized as vector-only hits (round-7
-    /// P1-2 — without a floor, MiniLM's noise floor made every query
+    /// P1-2 — without a floor, the embedder's noise floor made every query
     /// "match" ~top_k documents and zero-hit queries return filler). 0.25
-    /// sits just under MiniLM's measured unrelated-pair band on the
-    /// corrected embed pipeline (2026-12 measured: unrelated ≈ 0.08,
-    /// paraphrase ≈ 0.37; before that fix — the tokenizer.json's built-in
-    /// Fixed-128 padding + PAD-inclusive mean, see `retrieval::embedding` —
-    /// ALL pairs collapsed into 0.62-0.91 and this floor never fired):
-    /// raise it if your corpus produces noisy weak hits, lower it only if
-    /// genuinely relevant memories are being dropped.
+    /// was sized just under the pre-P2 MiniLM default's measured
+    /// unrelated-pair band on the corrected embed pipeline (unrelated ≈
+    /// 0.08, paraphrase ≈ 0.37; before the P0 fix — the tokenizer.json's
+    /// built-in Fixed-128 padding + PAD-inclusive mean, see
+    /// `retrieval::embedding` — ALL pairs collapsed into 0.62-0.91 and this
+    /// floor never fired). The P2 default model
+    /// (paraphrase-multilingual-MiniLM-L12-v2) re-measures: query-level
+    /// Chinese unrelated ≤ 0.24 and true paraphrase ≥ 0.72, so 0.25 still
+    /// separates the query-level bands; doc-level Chinese unrelated pairs
+    /// span 0.17-0.34 and sit partially above it — the same looseness the
+    /// English doc-level pairs always had, recalibration pending (see the
+    /// anchor tests in `retrieval::embedding`). Raise it if your corpus
+    /// produces noisy weak hits, lower it only if genuinely relevant
+    /// memories are being dropped.
     #[serde(default = "SemanticConfig::default_min_cosine")]
     pub min_cosine: f32,
     /// Language-aware override of the semantic fusion's BM25-arm gate for
@@ -444,13 +454,19 @@ pub struct SemanticConfig {
     /// identical to `None`). When enabled, a query whose CJK character
     /// ratio reaches `fusion::CJK_VECTOR_ARM_DISABLE_RATIO` (0.9 —
     /// near-pure Chinese only) skips the vector arm entirely and falls
-    /// back to the BM25 arm's ranking: the measured Chinese cosine bands
-    /// make the arm pure noise for such queries (all 17 measured
-    /// unrelated pairs 0.4536–0.6874, paraphrase band overlapping with no
-    /// separating threshold, verbatim queries ranked inverted — see the
-    /// constant's doc and `retrieval::embedding` for the full record).
-    /// Mixed queries keep the vector arm: their rank-0 correctness rides
-    /// on surviving English tokens.
+    /// back to the BM25 arm's ranking. The knob was introduced on the
+    /// pre-P2 MiniLM default's measurements, where the Chinese cosine arm
+    /// was pure [UNK]-noise (all 17 measured unrelated pairs
+    /// 0.4536–0.6874, paraphrase band overlapping with no separating
+    /// threshold, verbatim queries ranked inverted). The P2 default model
+    /// (paraphrase-multilingual-MiniLM-L12-v2) restored a real Chinese
+    /// signal band — paraphrase ≥ 0.72, the verbatim inversion fixed,
+    /// cross-language recall now exists — so the knob stays OPT-IN with
+    /// `None` = default pending the P2 recalibration slice's
+    /// default-value re-decision (both measurement records: the
+    /// constant's doc and `retrieval::embedding`). Mixed queries keep the
+    /// vector arm: their rank-0 correctness rides on surviving English
+    /// tokens.
     ///
     /// Orthogonal to `cjk_bm25_arm_gate`, and the two can be set
     /// together — that combination is the measured repair shape for
@@ -478,8 +494,17 @@ impl Default for SemanticConfig {
 }
 
 impl SemanticConfig {
+    /// P2 (2026-12): paraphrase-multilingual-MiniLM-L12-v2 replaced
+    /// all-MiniLM-L6-v2 as the default — its XLM-R vocabulary (250037
+    /// tokens) eliminates the Chinese [UNK] artifact outright (0% vs the
+    /// MiniLM-era 75.8-87.5%), and the re-measured bands are pinned by the
+    /// anchor tests in `retrieval::embedding`. A config.toml
+    /// `[semantic] model_id` line still switches models: the directory is
+    /// derived from the id's last `/` segment (see
+    /// `mcp::embedding_service::model_dir`), and reindexing re-embeds
+    /// everything because query-time vectors are filtered by `model_id`.
     fn default_model_id() -> String {
-        "sentence-transformers/all-MiniLM-L6-v2".to_string()
+        "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2".to_string()
     }
     fn default_top_k() -> usize {
         50

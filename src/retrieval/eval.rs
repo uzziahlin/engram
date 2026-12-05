@@ -1408,11 +1408,13 @@ mod tests {
     // deployment reaches after `engram reindex`.
     //
     // Layer-1 scope note: everything here runs on the lookup stub and pins
-    // BEHAVIOR CONTRACTS only. Real-model measurements — MiniLM's [UNK] rate
-    // on CJK text, the Chinese BM25 relevance band under jieba vs per-char,
-    // the Chinese cosine distribution against the 0.25 min_cosine floor —
-    // belong to a dedicated measurement session before any gate/threshold
-    // behavior changes (see
+    // BEHAVIOR CONTRACTS only. Real-model measurements — the Chinese [UNK]
+    // rate (MiniLM-era pilot 75.8-87.5%, multilingual default 0%, pinned by
+    // cjk_unk_rate_multilingual_zero below), the Chinese cosine distribution
+    // against the 0.25 min_cosine floor (pinned by the corrected_pipeline_*
+    // anchor tests in retrieval::embedding), and the Chinese BM25 relevance
+    // band under jieba vs per-char (model-independent) — belong to dedicated
+    // measurement sessions before any gate/threshold behavior changes (see
     // semantic_cjk_heavy_query_degenerates_empty_current_state below for the
     // pinned current state).
 
@@ -1998,19 +2000,25 @@ mod tests {
 
     /// S3-A golden, the fuse-side kill switch end to end: with
     /// `disable_cjk_vector_arm` ON, a pure-Chinese query ranks by the BM25
-    /// arm alone and the measured verbatim inversion DISAPPEARS.
+    /// arm alone and a vector-arm-driven inversion DISAPPEARS.
     ///
-    /// The stub reproduces the measured shape (layer-2, see
-    /// `fusion::CJK_VECTOR_ARM_DISABLE_RATIO` and the
-    /// `corrected_pipeline_chinese_measure_bands` anchor): the verbatim
-    /// golden query `数据库文件被锁死` (the cjk-lock-direct case) scores its
-    /// true target below a cross-topic Chinese document through the vector
-    /// arm. Knob OFF (default config): the noise row rides its vector-only
-    /// rank 0 to the top — the inversion, pinned so the knob-on assertion
-    /// cannot rot into a tautology. Knob ON: the vector arm is skipped
-    /// BEFORE the embed, the noise row (no BM25 arm, zero lexical overlap)
-    /// drops out of the fused list entirely, and the true target holds
-    /// primary rank on its BM25 arm alone.
+    /// The stub deterministically reproduces the inversion SHAPE the knob
+    /// defends against: the noise row shares the query's stub axis, so its
+    /// vector-only rank 0 outranks the BM25-only target. The real-model
+    /// measurement that MOTIVATED the knob — the MiniLM-era verbatim
+    /// inversion, true target 0.7232 < cross-topic 0.7427 — is FIXED under
+    /// the P2 multilingual default (0.7467 > 0.4347, pinned by
+    /// `corrected_pipeline_chinese_measure_bands` in retrieval::embedding),
+    /// so the knob remains an opt-in protective mechanism (default `None` =
+    /// off) whose default value is re-decided by the P2 recalibration slice;
+    /// both measurement records live on
+    /// `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`. Knob OFF (default config):
+    /// the noise row rides its vector-only rank 0 to the top — the inversion
+    /// shape, pinned so the knob-on assertion cannot rot into a tautology.
+    /// Knob ON: the vector arm is skipped BEFORE the embed, the noise row
+    /// (no BM25 arm, zero lexical overlap) drops out of the fused list
+    /// entirely, and the true target holds primary rank on its BM25 arm
+    /// alone.
     #[cfg(feature = "semantic")]
     #[test]
     fn disable_cjk_vector_arm_knob_ranks_pure_chinese_by_bm25() {
@@ -2177,47 +2185,47 @@ mod tests {
 
     // ─── Layer-2 anchor 1: CJK [UNK] rate through the real tokenizer ────
 
-    /// Layer-2 anchor-1 measurement, formalized (2026-12 pilot, re-measured
-    /// through the REAL `tokenizers` crate path). The pilot measured the
-    /// golden-set Chinese text at 75.8–87.5% [UNK] through MiniLM's
-    /// tokenizer; this test pins those numbers so the evidence behind the
-    /// language-aware gate (`fusion::effective_bm25_arm_gate`,
-    /// `SemanticConfig::cjk_bm25_arm_gate`) is reproducible rather than
-    /// folklore: MiniLM's vocabulary holds 265 single-character CJK tokens
-    /// of 30522 (0.87%, mostly Japanese kanji leaked from bert's training
-    /// corpus), so Chinese text turns into [UNK] sequences, every [UNK]
-    /// shares one vector, and mean-pooling makes the Chinese cosine arm a
-    /// high-similarity noise source the 0.25 `min_cosine` floor cannot
-    /// filter.
+    /// Layer-2 anchor-1 measurement, re-pinned for the P2 default model
+    /// (paraphrase-multilingual-MiniLM-L12-v2). The MiniLM-era pilot
+    /// measured the same golden-set Chinese text at 75.8–87.5% [UNK] —
+    /// MiniLM's 30522-token vocabulary holds only 265 single-character CJK
+    /// tokens (0.87%, mostly Japanese kanji leaked from bert's training
+    /// corpus), so Chinese text turned into [UNK] sequences, every [UNK]
+    /// shared one vector, and mean-pooling made the Chinese cosine arm a
+    /// high-similarity noise source the 0.25 `min_cosine` floor could not
+    /// filter. That root cause is exactly what the P2 model switch
+    /// eliminates: the XLM-R vocabulary (250037 tokens) covers Chinese
+    /// fully, and the REAL `tokenizers` crate path measures ZERO [UNK] on
+    /// every anchor text below (a nonzero rate would mean the default
+    /// model or its tokenizer changed).
     ///
     /// Two first-principles corrections from the pilot, the reason this
-    /// test has no jieba variant:
-    /// - jieba is IRRELEVANT to [UNK]: all-MiniLM-L6-v2's tokenizer.json is
-    ///   BertNormalizer + BertPreTokenizer + WordPiece — BertPreTokenizer
-    ///   splits every CJK character independently (spaces or not) before
-    ///   WordPiece, so "Chinese text through jieba, then MiniLM" encodes
-    ///   identically to the raw text. jieba shapes the BM25/FTS side only;
-    ///   a "jieba UNK rate" does not exist as a concept.
+    /// test has no jieba variant (both hold for the multilingual tokenizer
+    /// too):
+    /// - jieba is IRRELEVANT to [UNK]: jieba shapes the BM25/FTS side only,
+    ///   while the embedder's tokenizer sees the raw text either way, so
+    ///   "Chinese text through jieba, then the embedder" encodes identically
+    ///   to the raw text. A "jieba UNK rate" does not exist as a concept.
     /// - Truncation is IRRELEVANT here: the published tokenizer.json
     ///   carries a 128-token truncation, but the embed path overrides it
     ///   to min(max_position_embeddings, 512) = 512 (embedding.rs
     ///   `from_local`); every measured text sits far below both limits, so
     ///   the rate is unaffected either way.
     ///
-    /// Scope: tokenizer.json only (0.45 MB) — no model weights, no 90 MB
-    /// download; the real-model cosine distributions belong to layer-2
-    /// anchor 3. Rate denominator = the text's CJK characters in the
+    /// Scope: tokenizer.json only (8.7 MB) — no model weights, no 470 MB
+    /// download; the real-model cosine distributions belong to the
+    /// `corrected_pipeline_*_bands` anchor tests in `retrieval::embedding`.
+    /// Rate denominator = the text's CJK characters in the
     /// `is_cjk_character` sense (the same detection the BM25-side language
-    /// gate uses); the pilot's Python WordPiece simulation differs by
-    /// normalizer details only, so the pinned number carries a small window.
+    /// gate uses).
     #[cfg(feature = "semantic")]
     #[test]
-    #[ignore = "needs the MiniLM tokenizer.json (0.45 MB, no model weights):\n  \
-            mkdir -p ~/.engram/models/all-MiniLM-L6-v2 && curl -L --fail -C - -o \
-            ~/.engram/models/all-MiniLM-L6-v2/tokenizer.json \
-            https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/main/tokenizer.json\n  \
+    #[ignore = "needs the multilingual tokenizer.json (8.7 MB, no model weights):\n  \
+            mkdir -p ~/.engram/models/paraphrase-multilingual-MiniLM-L12-v2 && curl -L --fail -C - -o \
+            ~/.engram/models/paraphrase-multilingual-MiniLM-L12-v2/tokenizer.json \
+            https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/resolve/main/tokenizer.json\n  \
             then run: cargo test --locked --features semantic -- --ignored cjk_unk_rate --nocapture"]
-    fn cjk_unk_rate_matches_pilot_numbers() {
+    fn cjk_unk_rate_multilingual_zero() {
         use tokenizers::Tokenizer;
 
         let path =
@@ -2229,30 +2237,40 @@ mod tests {
                 path.display()
             )
         });
+        // XLM-R vocabulary: the unknown token is `<unk>` (MiniLM's WordPiece
+        // used `[UNK]`).
         let unk_id = tokenizer
-            .token_to_id("[UNK]")
-            .expect("WordPiece vocab carries [UNK]");
+            .token_to_id("<unk>")
+            .expect("XLM-R vocab carries <unk>");
 
-        // (label, text, pilot UNK rate) — texts are the golden rows' REAL
-        // embedding texts (failure = incident + "\n" + root_cause;
-        // procedural = workflow_name + "\n" + steps joined by spaces) and
-        // the pure-Chinese golden queries, exactly the pilot's corpus.
-        const PILOT: &[(&str, &str, f32)] = &[
+        // (label, text) — texts are the golden rows' REAL embedding texts
+        // (failure = incident + "\n" + root_cause; procedural =
+        // workflow_name + "\n" + steps joined by spaces) and the
+        // pure-Chinese golden queries, exactly the pilot's corpus plus the
+        // paraphrase query and the first unrelated sentence (all six
+        // measured at 0% in the P2 harness run).
+        const ANCHOR_TEXTS: &[(&str, &str)] = &[
             (
                 "f-cjk-lock embedding text",
                 "多进程写入时数据库文件被锁死\n多个进程同时打开同一个数据库文件，写锁互相阻塞",
-                0.811,
             ),
-            ("query 数据库文件被锁死", "数据库文件被锁死", 0.875),
-            ("query 每天晚上自动备份数据", "每天晚上自动备份数据", 0.800),
+            ("query 数据库文件被锁死", "数据库文件被锁死"),
+            ("query 每天晚上自动备份数据", "每天晚上自动备份数据"),
             (
                 "p-cjk-backup embedding text",
                 "每晚维护任务\n备份整个数据库文件 清理过期的查询日志 合并重复的记忆条目",
-                0.758,
+            ),
+            (
+                "query 多个进程并发写同一个数据库文件",
+                "多个进程并发写同一个数据库文件",
+            ),
+            (
+                "unrelated 构建脚本句",
+                "构建脚本把静态检查和单测分开跑，提交前必须全部通过",
             ),
         ];
 
-        for (label, text, pilot) in PILOT {
+        for (label, text) in ANCHOR_TEXTS {
             let encoding = tokenizer.encode(*text, true).expect("encode golden text");
             let unk = encoding
                 .get_ids()
@@ -2264,26 +2282,22 @@ mod tests {
                 .filter(|c| crate::storage::repository::is_cjk_character(*c))
                 .count();
             assert!(cjk > 0, "{label}: no CJK characters?!");
-            let rate = unk as f32 / cjk as f32;
+            // For the record, the MiniLM pilot rates on these same texts:
+            // 81.1% / 87.5% / 80.0% / 75.8% (and 80.0% / 76.0% on the two
+            // added rows) — the root cause of the Chinese noise bands. The
+            // multilingual vocabulary covers CJK fully: the rate is ZERO,
+            // not merely low.
             println!(
-                "{label}: {unk} [UNK] / {cjk} CJK chars = {:.1}% (pilot {:.1}%)",
-                rate * 100.0,
-                pilot * 100.0
+                "{label}: {unk} [UNK] / {cjk} CJK chars = {:.1}% (MiniLM pilot: \
+                 75.8-87.5% on these texts)",
+                unk as f32 * 100.0 / cjk as f32
             );
-            // The pilot number came from a Python WordPiece simulation; the
-            // real path may differ by normalizer details — re-pin
-            // consciously if the window breaks (tokenizer/vocab change).
-            assert!(
-                (rate - *pilot).abs() < 0.08,
-                "{label}: UNK rate {rate:.3} drifted from the pilot {pilot:.3} — \
-                 re-measure and re-pin consciously"
-            );
-            // And the qualitative conclusion the decision tree rests on:
-            // every anchor case stays in the HIGH band (>= 50%), which is
-            // what sent the CJK split down the P1 path.
-            assert!(
-                rate >= 0.5,
-                "{label}: UNK rate {rate:.3} left the HIGH band (>= 0.5)"
+            assert_eq!(
+                unk, 0,
+                "{label}: {unk} [UNK] tokens through the default tokenizer — the \
+                 multilingual vocabulary covers CJK fully (MiniLM measured 75.8-87.5% on \
+                 these texts); a nonzero rate means the default model or its tokenizer \
+                 changed — re-derive the P2 bands and re-pin consciously"
             );
         }
 
