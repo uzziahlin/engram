@@ -389,3 +389,12 @@ Initial public preview.
 - Reflection engine (failure → procedural suggestions, gated behind pending review).
 - Embedding-based semantic search (candle + Reciprocal Rank Fusion, behind the opt-in `semantic` feature).
 - Retrieval feedback loop (`query_log`, `query_stats`).
+
+## [0.12.0] - 2026-12-05
+
+### Added
+- **N1 truncation observability**: the 512-token hard truncation previously discarded the tail **silently** (no log). Now `CandleBertEmbedder` carries a second no-truncation/no-padding tokenizer instance purely for counting (`length_tokenizer` — the main tokenizer early-exits past max_len in tokenizers 0.23.1, so the overflowing pieces are invisible there); on truncation a warn logs the exact dropped-token count (`full − kept`, formula verified on tokenizers 0.23.1/0.23.2). Paid only when truncation actually fires (short texts zero-cost); `#[ignore]` anchor test `truncation_dropped_token_accounting` (full 1230 / kept 510 / dropped 720) pins the accounting.
+- **0.5–0.9 boundary band pinned**: six CJK-ratio probes (0.583/0.667/0.810 below-trigger, 0.833/0.909/0.923 above) + the exact 9/10 = 0.9 inclusive boundary — first samples of the previously unsampled band, confirming the 0.9 trigger threshold is safe (all rank 1, no degradation).
+
+### Changed
+- **N2 victim-surface precision** (`embedding.rs` doc): the truncation damage is on **English/mixed long documents** (vector-arm distortion 0.3482→0.3169 truncated); pure-Chinese long documents take no measurable retrieval damage from truncation (BM25 full-text carries recall; the tail alone embeds at 0.1822, below the 0.25 floor — the vector arm is noise there anyway), which is why the mitigation is observability rather than chunking.

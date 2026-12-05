@@ -47,6 +47,29 @@
 //! pairs — the zero-overlap backup paraphrase vs the lock-doc×unrelated pair
 //! — so that was a cross-pair comparison, not a ranking inversion. The
 //! same-query inversion above is the real measured case.)
+//!
+//! Truncation victim surface (N1, refined 2026-12 — this documents WHY the
+//! truncation below is observable only through a warning, not through scores):
+//! `from_local` truncates at `max_position_embeddings.min(512)` — exactly 512
+//! for MiniLM — and the tokenizer's tokenize-time early-exit makes everything
+//! past that cap invisible to the model: the embedding of a text cut to its
+//! first 512 tokens is BIT-IDENTICAL to the embedding of the full text
+//! (measured on a 781-token Chinese ops manual; 269 of 781 tokens, 34%,
+//! dropped — all from the tail). The measured victim surface:
+//! - English/mixed long documents: the vector arm loses the tail topic —
+//!   the measured English tail-topic cosine fell 0.3482 (full text) →
+//!   0.3169 (truncated). `embed` warns with the exact dropped-token count
+//!   when this happens (one warn per truncated text; each memory is
+//!   embedded once per write, so this cannot flood).
+//! - Pure-Chinese long documents: NO measurable end-to-end damage — BM25/FTS
+//!   index the full text regardless of the vector cap, and the Chinese
+//!   cosine arm is [UNK]-noise anyway: a Chinese tail section embedded
+//!   ALONE scores 0.1822 against its own topic query, below the 0.25
+//!   `min_cosine` floor — the truncation loss is unobservable in the cosine
+//!   channel because there was no Chinese signal there to lose.
+//!
+//! So the mitigation is observability for the English/mixed surface, not
+//! chunking (chunking is deferred to the multilingual-model era, P2).
 
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -66,8 +89,15 @@ pub trait EmbeddingProvider: Send + Sync {
 pub struct CandleBertEmbedder {
     model: BertModel,
     tokenizer: Tokenizer,
+    /// Second tokenizer instance with truncation AND padding disabled: used
+    /// only by the truncation warning to count a text's FULL token length
+    /// (the truncated `tokenizer` early-exits past `max_len`, so the dropped
+    /// tail's size is invisible there — see `warn_truncation`).
+    length_tokenizer: Tokenizer,
     device: Device,
     dim: usize,
+    /// The positional-embedding cap the `tokenizer` truncates at.
+    max_len: usize,
     model_id: String,
 }
 
@@ -96,6 +126,21 @@ impl CandleBertEmbedder {
             }))
             .map_err(anyhow::Error::msg)
             .context("configure tokenizer truncation")?;
+        // Truncation observability (N1): the truncated tokenizer early-exits
+        // past max_len tokens, so once a text is truncated nothing in its
+        // Encoding reveals how MUCH was dropped. This second instance keeps
+        // the tokenizer.json's no-truncation form (the published file's
+        // built-in truncation of 128 must be explicitly disabled, as must its
+        // Fixed-128 padding) so `embed` can count the full token length and
+        // warn with the exact dropped-token count.
+        let mut length_tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
+            .map_err(anyhow::Error::msg)
+            .context("load tokenizer.json")?;
+        length_tokenizer
+            .with_truncation(None)
+            .map_err(anyhow::Error::msg)
+            .context("disable tokenizer.json built-in truncation")?;
+        length_tokenizer.with_padding(None);
         // Disable padding, overriding the tokenizer.json's built-in
         // `padding: Fixed 128`: batch=1 needs none, and without this every
         // encode() returns exactly 128 ids — [PAD] (id 0) rides into
@@ -113,10 +158,54 @@ impl CandleBertEmbedder {
         Ok(Self {
             model,
             tokenizer,
+            length_tokenizer,
             device,
             dim,
+            max_len,
             model_id: model_id.to_string(),
         })
+    }
+
+    /// Log the truncation loss for one encode. `enc` is the truncated encode
+    /// of `text` (its `overflowing` is non-empty). The exact dropped count
+    /// requires re-tokenizing the full text WITHOUT truncation: the truncated
+    /// tokenizer early-exits past `max_len`, so its Encoding cannot see how
+    /// much was dropped (the overflowing remnant there is just the headroom
+    /// between the tokenize budget and the special-token reservation, not the
+    /// loss). The extra tokenize pass of the full text is paid only by
+    /// truncated texts.
+    fn warn_truncation(&self, text: &str, enc: &tokenizers::Encoding) {
+        // Content tokens kept by the truncated encode ([CLS]/[SEP] excluded
+        // via the special-tokens mask).
+        let kept = enc
+            .get_special_tokens_mask()
+            .iter()
+            .filter(|m| **m == 0)
+            .count();
+        // add_special_tokens=false → no [CLS]/[SEP], so the id count IS the
+        // full content-token count.
+        let total = self
+            .length_tokenizer
+            .encode(text, false)
+            .map(|full| full.get_ids().len());
+        match total {
+            Ok(total) if total > kept => {
+                let dropped = total - kept;
+                let max_len = self.max_len;
+                tracing::warn!(
+                    "embedding truncated: {dropped} of {total} tokens dropped past the \
+                     {max_len}-token limit; the stored vector covers only the first {kept} \
+                     (BM25/FTS still index the full text)"
+                );
+            }
+            _ => {
+                let max_len = self.max_len;
+                tracing::warn!(
+                    "embedding truncated past the {max_len}-token limit; tail tokens have no \
+                     vector (BM25/FTS still index the full text)"
+                );
+            }
+        }
     }
 }
 
@@ -128,6 +217,17 @@ impl EmbeddingProvider for CandleBertEmbedder {
                 .tokenizer
                 .encode(*t, true)
                 .map_err(anyhow::Error::msg)?;
+            // Truncation observability (N1): overflowing is non-empty exactly
+            // when this encode was truncated (content > max_len − 2 special
+            // tokens) — without this, a long memory's tail would be dropped
+            // from the vector SILENTLY (bit-identical to a 512-token prefix,
+            // see the module docs for the measured victim surface). At most
+            // one warn per truncated text per embed call: embed is called
+            // once per memory write (index/reindex) or per query, never in a
+            // loop, so this cannot flood.
+            if !enc.get_overflowing().is_empty() {
+                self.warn_truncation(t, &enc);
+            }
             // batch=1 with padding disabled → seq holds exactly the real
             // tokens ([CLS] + content + [SEP], truncated at max_len). The
             // attention mask still rides into forward() explicitly — candle
@@ -446,6 +546,69 @@ mod tests {
             d1 <= 0.15 && d2 <= 0.15,
             "same-topic cross-language pairs must stay near-orthogonal (measured -0.0323 / \
              0.1322, all below the 0.25 floor), got {d1:.4} / {d2:.4}"
+        );
+    }
+
+    /// N1 truncation accounting anchor, against the REAL tokenizer/model
+    /// (run manually with --features semantic). Pins the three facts the
+    /// truncation warning is built on:
+    /// - a >512-token text IS truncated by `from_local`'s tokenizer (ids ==
+    ///   the positional cap, overflowing non-empty — the warn's trigger);
+    /// - the dropped count the warn reports is exactly
+    ///   `full ids (no truncation, no special tokens) − kept content tokens`
+    ///   (the truncated tokenizer early-exits, so its Encoding cannot see the
+    ///   loss — the length_tokenizer re-tokenizes the full text for it);
+    /// - embed still succeeds with a normalized vector: truncation loses tail
+    ///   COVERAGE, not the whole embedding.
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn truncation_dropped_token_accounting() {
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join(".engram/models/all-MiniLM-L6-v2");
+        ensure_model("sentence-transformers/all-MiniLM-L6-v2", &dir).unwrap();
+        let e =
+            CandleBertEmbedder::from_local(&dir, "sentence-transformers/all-MiniLM-L6-v2").unwrap();
+        let long = "The database file was locked by a concurrent writer and the WAL kept growing \
+                    without bound during the nightly checkpoint window\n\
+                    Every night the maintenance job backs up the whole database file and prunes \
+                    the expired query logs past retention"
+            .repeat(30);
+        let v = e.embed(&[&long]).unwrap();
+        let norm: f32 = v[0].iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!(
+            (norm - 1.0).abs() < 1e-3,
+            "must be L2-normalized, got {norm}"
+        );
+
+        let enc = e.tokenizer.encode(&*long, true).unwrap();
+        assert_eq!(
+            enc.get_ids().len(),
+            e.max_len,
+            "truncated to the positional cap"
+        );
+        assert!(
+            !enc.get_overflowing().is_empty(),
+            "truncation must be detectable via overflowing"
+        );
+        let kept = enc
+            .get_special_tokens_mask()
+            .iter()
+            .filter(|m| **m == 0)
+            .count();
+        let full = e
+            .length_tokenizer
+            .encode(&*long, false)
+            .unwrap()
+            .get_ids()
+            .len();
+        assert!(
+            full > kept,
+            "the full text must tokenize to more tokens than the kept content ({full} vs {kept})"
+        );
+        println!(
+            "truncation accounting: full {full} tokens, kept {kept}, dropped {} (the warn's number)",
+            full - kept
         );
     }
 }

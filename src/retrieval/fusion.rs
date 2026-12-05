@@ -633,4 +633,88 @@ mod tests {
             cjk_vector_arm_disabled("数据库文件被锁死", None)
         );
     }
+
+    /// The 0.5-0.9 boundary band, first-sampled 2026-12 (layer-2 round 4,
+    /// SECTION E: six probes × three configs × both tokenizers, all rank 1,
+    /// no regression). Previously this band was declared "unmeasured,
+    /// unoccupied" (see [`CJK_VECTOR_ARM_DISABLE_RATIO`]); these six probes
+    /// are its first and only occupants, pinned here so the 0.9 trigger
+    /// semantics cannot drift. Two shapes:
+    /// - three mixed queries carrying one surviving English token
+    ///   (lock/wal) — ratios 0.58-0.81, in the band's LOWER half;
+    /// - three numeric-boundary queries (`…了30次` / `…了3次` /
+    ///   `…超时5分钟`) — the most common "quasi-pure-Chinese" shape in real
+    ///   queries, straddling the 0.9 line.
+    #[test]
+    fn cjk_boundary_band_probes_pinned() {
+        // (probe query, exact cjk_char_ratio). Ratios hand-checked against
+        // `is_cjk_character` (CJK ideographs only — ASCII digits, latin
+        // letters and spaces are NOT CJK).
+        let probes: [(&str, f32); 6] = [
+            ("数据库文件锁死 lock", 7.0 / 12.0),                     // 0.5833
+            ("数据库文件被锁死 写锁冲突 lock", 12.0 / 18.0),         // 0.6667
+            ("多进程写入冲突数据库文件被锁死死锁 wal", 17.0 / 21.0), // 0.8095
+            ("数据库文件被锁死了30次", 10.0 / 12.0),                 // 0.8333
+            ("数据库文件被锁死了3次", 10.0 / 11.0),                  // 0.9091
+            ("数据库文件被锁死超时5分钟", 12.0 / 13.0),              // 0.9231
+        ];
+        for (probe, expected) in probes {
+            let ratio = cjk_char_ratio(probe);
+            assert!(
+                (ratio - expected).abs() < 1e-6,
+                "{probe:?}: ratio {ratio}, expected {expected}"
+            );
+        }
+
+        // Trigger boundary from BELOW (>= 0.9, knob on): the four sub-0.9
+        // probes keep the vector arm — measured A2 == A0 bit-identical scores
+        // (rank 1 at 0.8527/0.8540), the mixed probes' English token riding
+        // the arm is untouched.
+        for (probe, _) in probes.iter().take(4) {
+            assert!(
+                !cjk_vector_arm_disabled(probe, Some(true)),
+                "knob-on must NOT strip the vector arm below the 0.9 line: {probe:?}"
+            );
+        }
+        // Trigger boundary from ABOVE: the two numeric probes past 0.9 lose
+        // the arm — measured rank 1 held (0.7040 BM25-only vs 0.8527 dual),
+        // only the noise rows vanished.
+        for (probe, _) in probes.iter().skip(4) {
+            assert!(
+                cjk_vector_arm_disabled(probe, Some(true)),
+                "knob-on must strip the arm past the 0.9 line: {probe:?}"
+            );
+        }
+        // Default configs keep the arm for every probe (zero behavior change
+        // out of the box — the knob is opt-in).
+        for knob in [None, Some(false)] {
+            for (probe, _) in probes {
+                assert!(
+                    !cjk_vector_arm_disabled(probe, knob),
+                    "knob {knob:?} must never disable the arm for {probe:?}"
+                );
+            }
+        }
+    }
+
+    /// The exact >= boundary of the 0.9 trigger, constructed in isolation: a
+    /// query whose CJK ratio is EXACTLY
+    /// [`CJK_VECTOR_ARM_DISABLE_RATIO`] crosses it (9 CJK chars of 10 =
+    /// 0.9), one asymptotically below does not — the trigger is inclusive on
+    /// the disabled side, mirroring the BM25-arm gate's `>=` semantics.
+    #[test]
+    fn cjk_vector_arm_boundary_is_inclusive_at_0_9() {
+        let at = "中文中文中中字字字a"; // 9 CJK of 10 chars = 0.9 exactly
+        assert!((cjk_char_ratio(at) - 0.9).abs() < 1e-6);
+        assert!(
+            cjk_vector_arm_disabled(at, Some(true)),
+            "ratio exactly 0.9 must trigger (>= semantics)"
+        );
+        let below = "中文中文中中字字字ab"; // 9 CJK of 11 chars ≈ 0.818
+        assert!(cjk_char_ratio(below) < CJK_VECTOR_ARM_DISABLE_RATIO);
+        assert!(
+            !cjk_vector_arm_disabled(below, Some(true)),
+            "ratio below 0.9 must keep the arm"
+        );
+    }
 }
