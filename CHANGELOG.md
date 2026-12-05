@@ -5,6 +5,31 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.0] - 2026-12-05
+
+> **P2 complete — the semantic arm's default embedding model switches to the multilingual MiniLM** (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`), repairing the Chinese vector arm end to end and adding cross-language recall. Upgrading requires a full `engram reindex` (existing vectors were produced by the old model).
+
+### Changed
+- **Default model → multilingual MiniLM (P2 slice 1)**: Chinese UNK rate 75.8–87.5% → **0%** (the old model's tokenizer shattered Chinese text into `<unk>`); the Chinese verbatim inversion FIXED (true target 0.7467 > cross-topic 0.4347); the Chinese paraphrase band becomes a real signal (0.7242–0.7667, no longer overlapping the unrelated band); cross-language (CN query × EN doc) recall appears for the first time (0.4887 / 0.5479, previously near-orthogonal); English anchors improve too (unrelated 0.1273 < 0.15, separation 0.29 → 0.41). All bands re-pinned by `#[ignore]` anchor tests.
+- **`min_cosine` floor recalibration DECIDED: stays 0.25 (P2 slice 2)**: the new English doc-level measurement anchor found the raise-to-0.38 criterion failing — a same-register unrelated outlier (auth-refactor×nightly 0.4668) overlaps the weak-true band (0.4279–0.5620) with no separating threshold, so raising the floor would trade known noise leakage for dropping measured weak-true pairs; the real-model golden rank baseline (26 cases, MRR 0.9192) confirms the 0.25 floor drops nothing.
+- **`disable_cjk_vector_arm` default re-decision LANDED: stays `None` (P2 slice 2)**: the three MiniLM-era indictments (fake-high paraphrase band, verbatim inversion, zero cross-language recall) are all overturned by the multilingual model — with the arm now carrying real signal, disabling it would lose recall instead of filtering noise. Opt-in semantics unchanged; the flip trigger (pure-Chinese fused top-k measurably degrading vs BM25-only on the standing baseline) is documented on both the config field and the fusion constant.
+- **`cjk_bm25_arm_gate` 0.45 confirmed model-independent (P2 slice 2)**: the gate is measured on BM25 calibrated relevance under both tokenizers — a lexical quantity that never touches the embedding model; switching `semantic.model_id` does not require re-measuring it (doc).
+
+### Added
+- **Real-model golden rank baseline** (`#[ignore]`): all 26 golden cases ranked through the real pipeline (embedder swap + reindex — the exact post-`engram reindex` deployment state), full per-case table with `--nocapture`; loose class assertions (paraphrase/cjk rank ≤ 2, distractor negative control, cross-language recall exists, no case empty) — the standing monitor any future model switch is judged against.
+- **Cross-language golden cases ×2 (P2 slice 3)**: Chinese queries against English-content memories (`crosslang-wal-growth` / `crosslang-nightly-backup`), with a stub rank-0 twin test pinning that a perfect cross-language vector signal overrides lexical noise end to end — the capability the MiniLM era measured at zero.
+- **English doc-level measurement anchor** (`#[ignore]`, P2 slice 2): 9 unrelated + 5 weak-true doc pairs on verbatim golden-corpus embedding texts (main band 0.1273–0.3672, same-register outlier 0.4668, weak-true 0.4279–0.5620) — the data behind the floor decision.
+- **UNK anchors extended (P2 slice 3)**: the cross-language and mixed golden queries join the 0%-UNK contract (`cjk_unk_rate_multilingual_zero`).
+
+## [0.12.0] - 2026-12-05
+
+### Added
+- **N1 truncation observability**: the 512-token hard truncation previously discarded the tail **silently** (no log). Now `CandleBertEmbedder` carries a second no-truncation/no-padding tokenizer instance purely for counting (`length_tokenizer` — the main tokenizer early-exits past max_len in tokenizers 0.23.1, so the overflowing pieces are invisible there); on truncation a warn logs the exact dropped-token count (`full − kept`, formula verified on tokenizers 0.23.1/0.23.2). Paid only when truncation actually fires (short texts zero-cost); `#[ignore]` anchor test `truncation_dropped_token_accounting` (full 1230 / kept 510 / dropped 720) pins the accounting.
+- **0.5–0.9 boundary band pinned**: six CJK-ratio probes (0.583/0.667/0.810 below-trigger, 0.833/0.909/0.923 above) + the exact 9/10 = 0.9 inclusive boundary — first samples of the previously unsampled band, confirming the 0.9 trigger threshold is safe (all rank 1, no degradation).
+
+### Changed
+- **N2 victim-surface precision** (`embedding.rs` doc): the truncation damage is on **English/mixed long documents** (vector-arm distortion 0.3482→0.3169 truncated); pure-Chinese long documents take no measurable retrieval damage from truncation (BM25 full-text carries recall; the tail alone embeds at 0.1822, below the 0.25 floor — the vector arm is noise there anyway), which is why the mitigation is observability rather than chunking.
+
 ## [0.11.0] - 2026-12-04
 
 > **S3-A: opt-in kill switch for the Chinese semantic vector arm** — full-panorama cosine measurement (35 unique pairs, two runs digit-for-digit) proved that on the corrected pipeline, Chinese embeddings are semantically meaningless: 17 unrelated-pair cosines ALL fall in [0.4536, 0.6874] (the 0.25 floor catches none), the Chinese paraphrase band [0.5369, 0.9052] overlaps the unrelated band with no separation point, and scores are driven by shared surviving ultra-common characters (three-char overlap 0.9052 > one-char 0.7232 > zero 0.5369, strictly monotonic) — plus a same-query rank inversion (verbatim target 0.7232 < cross-topic doc 0.7427). Disabling the vector arm for pure-Chinese queries is data-proven lossless: BM25-only ranking on the golden corpus is correct and rescue via `cjk_bm25_arm_gate` continues to work.
@@ -275,7 +300,6 @@ Iteration round 2 — feedback loop, write quality, ops, and engineering-debt pa
 - CI: new `test-features` job runs the jieba + semantic test suites.
 
 ## [0.4.0] - 2026-09-08
-## [0.4.0] - 2026-09-08
 
 Deep-review fix batch (2026-09-08 全链路审查, see `docs/deep-review-2026-09.md`) plus the first feedback-loop / write-automation / graph-retrieval iterations.
 
@@ -389,12 +413,3 @@ Initial public preview.
 - Reflection engine (failure → procedural suggestions, gated behind pending review).
 - Embedding-based semantic search (candle + Reciprocal Rank Fusion, behind the opt-in `semantic` feature).
 - Retrieval feedback loop (`query_log`, `query_stats`).
-
-## [0.12.0] - 2026-12-05
-
-### Added
-- **N1 truncation observability**: the 512-token hard truncation previously discarded the tail **silently** (no log). Now `CandleBertEmbedder` carries a second no-truncation/no-padding tokenizer instance purely for counting (`length_tokenizer` — the main tokenizer early-exits past max_len in tokenizers 0.23.1, so the overflowing pieces are invisible there); on truncation a warn logs the exact dropped-token count (`full − kept`, formula verified on tokenizers 0.23.1/0.23.2). Paid only when truncation actually fires (short texts zero-cost); `#[ignore]` anchor test `truncation_dropped_token_accounting` (full 1230 / kept 510 / dropped 720) pins the accounting.
-- **0.5–0.9 boundary band pinned**: six CJK-ratio probes (0.583/0.667/0.810 below-trigger, 0.833/0.909/0.923 above) + the exact 9/10 = 0.9 inclusive boundary — first samples of the previously unsampled band, confirming the 0.9 trigger threshold is safe (all rank 1, no degradation).
-
-### Changed
-- **N2 victim-surface precision** (`embedding.rs` doc): the truncation damage is on **English/mixed long documents** (vector-arm distortion 0.3482→0.3169 truncated); pure-Chinese long documents take no measurable retrieval damage from truncation (BM25 full-text carries recall; the tail alone embeds at 0.1822, below the 0.25 floor — the vector arm is noise there anyway), which is why the mitigation is observability rather than chunking.

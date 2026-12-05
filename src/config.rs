@@ -418,12 +418,26 @@ pub struct SemanticConfig {
     /// floor never fired). The P2 default model
     /// (paraphrase-multilingual-MiniLM-L12-v2) re-measures: query-level
     /// Chinese unrelated ≤ 0.24 and true paraphrase ≥ 0.72, so 0.25 still
-    /// separates the query-level bands; doc-level Chinese unrelated pairs
-    /// span 0.17-0.34 and sit partially above it — the same looseness the
-    /// English doc-level pairs always had, recalibration pending (see the
-    /// anchor tests in `retrieval::embedding`). Raise it if your corpus
-    /// produces noisy weak hits, lower it only if genuinely relevant
-    /// memories are being dropped.
+    /// separates the query-level bands. Doc-level unrelated pairs sit
+    /// partially above it — Chinese 0.17-0.34, English 0.13-0.37 with a
+    /// same-register outlier at 0.47 (auth-refactor×nightly: two corpus
+    /// docs about genuinely disjoint topics that still land in the
+    /// near-domain band on register alone) — all pinned by the anchor
+    /// tests in `retrieval::embedding`.
+    ///
+    /// DECIDED, P2 recalibration slice (2026-12): the floor STAYS 0.25. The
+    /// raise-to-0.38 criterion (English doc-level unrelated upper edge
+    /// ≤ 0.36 AND weak-true lower edge ≥ 0.42) fails on the upper edge:
+    /// that 0.47 unrelated outlier overlaps the English weak-true band
+    /// (0.4279-0.5620), so no threshold separates register-level noise
+    /// from real same-topic pairs — raising the floor would trade known
+    /// noise leakage for dropping measured weak-true pairs. The
+    /// real-model golden rank baseline (`retrieval::eval::
+    /// real_model_golden_rank_baseline`, 26 cases) shows the 0.25 floor
+    /// dropping nothing: every case non-empty, the weak-lexical
+    /// paraphrase/cjk cases rank 1-2. Raise it if your corpus produces
+    /// noisy weak hits, lower it only if genuinely relevant memories are
+    /// being dropped.
     #[serde(default = "SemanticConfig::default_min_cosine")]
     pub min_cosine: f32,
     /// Language-aware override of the semantic fusion's BM25-arm gate for
@@ -445,7 +459,12 @@ pub struct SemanticConfig {
     /// the fluke and rescues every measured true target (0.4800 / 0.5357 /
     /// 0.5667 mixed, 0.5125 pure-CJK jieba, 0.7400 pure-CJK per-char),
     /// tightest margin 0.03. Calibrated on the 28-row golden corpus;
-    /// re-measure on CJK-heavy corpora before tightening.
+    /// re-measure on CJK-heavy corpora before tightening. Model-INDEPENDENT
+    /// by construction: the 0.45 gap is measured on BM25 calibrated
+    /// relevance under BOTH tokenizers (per-char and jieba), a lexical
+    /// quantity that never touches the embedding model — switching
+    /// `semantic.model_id` does NOT require re-measuring this gate (only
+    /// `min_cosine` moves with a model swap; see its doc).
     #[serde(default)]
     pub cjk_bm25_arm_gate: Option<f32>,
     /// S3-A opt-in kill switch for the semantic fusion's VECTOR arm on
@@ -461,10 +480,21 @@ pub struct SemanticConfig {
     /// threshold, verbatim queries ranked inverted). The P2 default model
     /// (paraphrase-multilingual-MiniLM-L12-v2) restored a real Chinese
     /// signal band — paraphrase ≥ 0.72, the verbatim inversion fixed,
-    /// cross-language recall now exists — so the knob stays OPT-IN with
-    /// `None` = default pending the P2 recalibration slice's
-    /// default-value re-decision (both measurement records: the
-    /// constant's doc and `retrieval::embedding`). Mixed queries keep the
+    /// cross-language recall now exists — and the P2 recalibration slice
+    /// has RE-DECIDED the default: it STAYS `None` (bit-for-bit unchanged).
+    /// Evidence: the three restored-signal measurements (verbatim fix
+    /// 0.7467 > cross-topic 0.4347; the real paraphrase band 0.7242-0.7667;
+    /// cross-language recall 0.5479 / 0.4887 — all pinned in
+    /// `retrieval::embedding`), where disabling the arm would now LOSE
+    /// recall instead of filtering noise; plus the standing real-model
+    /// golden rank baseline (`retrieval::eval::
+    /// real_model_golden_rank_baseline`, 26 cases, all non-empty) as the
+    /// permanent monitor. FLIP TRIGGER: pure-Chinese queries' fused top-k
+    /// measurably degrading against the BM25-only ranking on that baseline
+    /// re-opens this default (the one measured degradation so far is a
+    /// MIXED-query fusion effect — procedural-review rank 5 vs baseline 1 —
+    /// which this knob does not touch; its measured repair shape is this
+    /// knob + `cjk_bm25_arm_gate` together). Mixed queries keep the
     /// vector arm: their rank-0 correctness rides on surviving English
     /// tokens.
     ///

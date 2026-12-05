@@ -46,11 +46,16 @@
 //! - English anchors improved (unrelated 0.1273 < 0.15, paraphrase 0.5373,
 //!   separation 0.29 → 0.41).
 //!
-//! Residual, known and accepted for now: doc-level Chinese unrelated pairs
-//! span 0.17-0.34 and sit partially above the 0.25 floor — the same
-//! looseness the English doc-level pairs always had. Floor/gate
-//! recalibration and the S3-A knob default re-decision are the P2 follow-up
-//! slice (the knob stays opt-in with `None` = default until then).
+//! Residual, DECIDED (P2 recalibration slice, 2026-12): doc-level
+//! unrelated pairs sit partially above the 0.25 floor — Chinese 0.17-0.34,
+//! English 0.13-0.37 with a same-register outlier at 0.47
+//! (auth-refactor×nightly, pinned by
+//! `corrected_pipeline_english_doc_level_measure_bands`) — and the
+//! raise-to-0.38 criterion FAILED on that outlier: it overlaps the
+//! English weak-true band (0.4279-0.5620) with no separating threshold, so
+//! the floor stays 0.25 and the S3-A knob stays `None` = default (both
+//! decisions recorded in the config docs; the standing monitor is the
+//! real-model golden rank baseline in `retrieval::eval`).
 //!
 //! Truncation victim surface (N1, refined 2026-12 — this documents WHY the
 //! truncation below is observable only through a warning, not through scores):
@@ -615,6 +620,187 @@ mod tests {
              0.5479 / 0.4887 — a NEW capability the MiniLM arm did not have), got \
              {d1:.4} / {d2:.4}"
         );
+    }
+
+    /// English doc-level band measurement, pinned (P2 recalibration slice,
+    /// the English twin of `corrected_pipeline_chinese_measure_bands`). The
+    /// Chinese doc-level measurement found true-unrelated doc pairs at
+    /// 0.1661-0.3456 — partially above the 0.25 `min_cosine` floor — with
+    /// the same looseness attributed to the English doc-level pairs; this
+    /// test MEASURES that claim instead of leaving it folklore. Texts are
+    /// the golden corpus's REAL embedding texts verbatim (failure =
+    /// incident + "\n" + root_cause, decision = title + "\n" + rationale,
+    /// procedural = workflow_name + "\n" + steps joined, episodic =
+    /// summary + "\n" + content) plus same-domain engineering sentences in
+    /// the u1/u2/u3 style of the Chinese table, so the numbers transfer
+    /// 1:1 to the `min_cosine` decision.
+    ///
+    /// Measured band table (2026-12, the P2 harness record):
+    /// - true-unrelated doc pairs 0.1273-0.3672 (8 pairs): the English
+    ///   doc-level noise floor sits just under the Chinese one — same
+    ///   looseness, 0.38 would NOT separate this band;
+    /// - ONE same-style unrelated outlier, auth-refactor×nightly 0.4668:
+    ///   two corpus-shaped engineering-activity docs about genuinely
+    ///   disjoint topics (auth sessions vs nightly maintenance) still land
+    ///   in the near-domain band purely on register — the pair that fails
+    ///   the raise-to-0.38 criterion A on its own;
+    /// - a designed weak-true pair that the model REJECTS,
+    ///   cache×rrf-dec 0.1955 (vector-cache reload vs RRF fusion choice —
+    ///   same retrieval-design domain, disjoint mechanisms): recorded here
+    ///   as the boundary case "domain kinship is not relevance" and
+    ///   grouped with unrelated;
+    /// - weak-true doc pairs 0.4279-0.5620 (5 pairs): same topic, different
+    ///   document — the pairs a RAISED floor must not drop. The lower edge
+    ///   (sqlite-dec×wal 0.4279 / fts5×backfill 0.4290) clears the 0.42
+    ///   criterion with a thin margin, but the unrelated outlier above it
+    ///   (0.4668) overlaps that band — no threshold separates the two, so
+    ///   the floor stays 0.25 (the config doc carries the decision).
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn corrected_pipeline_english_doc_level_measure_bands() {
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
+        const WAL: &str = "The database file and its WAL kept growing without bound over months of use\nArchived rows kept their FTS and embedding payload; WAL was never checkpointed";
+        const NIGHTLY: &str = "Nightly maintenance pass\nBack up the database Prune the query log past retention Consolidate duplicate memories Checkpoint the WAL";
+        const BACKUP_DEC: &str = "Online SQLite backups with N-generation retention\nThe online backup API copies pages without locking out readers; keeping the last five generations bounds disk usage while covering a bad-write window of weeks";
+        const SQLITE_DEC: &str = "Use SQLite with FTS5 as the memory store\nSQLite bundles BM25 via FTS5, needs no server or API keys, and keeps every memory in one file on the user's machine; Postgres would trade the local-first guarantee for scale we do not have";
+        const TRANSPORT_DEC: &str = "stdio as the default MCP transport\nEvery MCP client launches stdio servers natively; HTTP adds an auth surface and a bind address to secure for a single-user local tool";
+        const RRF_DEC: &str = "Combine lexical and vector hits by reciprocal rank\nRank-based merging is scale-blind: a cosine noise floor and a calibrated text score each contribute a rank instead of one overwriting the other";
+        const AUTH_EXPIRY: &str = "Login sessions expired immediately after the token rotation deploy\nThe rotation wrote new expiry timestamps in milliseconds while the validator read seconds";
+        const AUTH_REFACTOR: &str = "Refactored the auth module to token-based sessions\nReplaced cookie login state in login.rs and session.rs with signed bearer-token sessions; all login flows now go through one helper";
+        const DEP_AUDIT: &str = "Dependency audit flagged an outdated HTTP client with a known CVE\nThe lockfile had not been regenerated after the advisory dropped";
+        const CI_ARM: &str = "Added native ARM runners to the CI build matrix\nCross-compiling aarch64 Linux was slower than emulated runners; native arm64 jobs cut the workflow from 25 minutes to 6";
+        const ONBOARDING: &str = "New contributor onboarding\nClone and build with cargo build Read the architecture section of the README Run the test suite once before changing anything Pick a starter issue labeled good-first-issue";
+        const BACKFILL: &str = "Chinese search returned nothing after the schema migration\nThe FTS tags backfill skipped CJK preprocessing, so migrated Chinese text was indexed as one unmatchable token";
+        const FTS5: &str = "FTS5 search crashed when the query contained SQL keywords like UNIQUE\nRaw user input flowed into the MATCH expression; UNIQUE and AND were parsed as column filters, not text terms";
+        const CACHE: &str = "Vector cache reloads on PRAGMA data_version change\ncached embedding vectors are reloaded when another process commits, so a stale set never serves";
+        // Same-domain-but-unrelated sentences, the English mirror of the
+        // Chinese u1/u2/u3 (CI/test/deploy shapes, disjoint from every doc
+        // topic above).
+        const U_LICENSE: &str =
+            "The license header check runs as a separate CI job before each release";
+        const U_BUILD: &str = "The build pipeline runs static checks and unit tests as separate steps, and every commit must pass both";
+        const U_MERGE: &str = "Every change waits for the full automated test suite and a human review sign-off before merging";
+        const U_DEPLOY: &str = "The deploy pipeline builds images automatically each dawn and pushes them to the internal registry";
+
+        let v = e
+            .embed(&[
+                WAL,
+                NIGHTLY,
+                BACKUP_DEC,
+                SQLITE_DEC,
+                TRANSPORT_DEC,
+                RRF_DEC,
+                AUTH_EXPIRY,
+                AUTH_REFACTOR,
+                DEP_AUDIT,
+                CI_ARM,
+                ONBOARDING,
+                BACKFILL,
+                FTS5,
+                CACHE,
+                U_LICENSE,
+                U_BUILD,
+                U_MERGE,
+                U_DEPLOY,
+            ])
+            .unwrap();
+        // Already L2-normalized by embed → the dot product IS the cosine.
+        let cosine =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() };
+        let (
+            wal,
+            nightly,
+            backup_dec,
+            sqlite_dec,
+            transport_dec,
+            rrf_dec,
+            auth_expiry,
+            auth_refactor,
+            dep_audit,
+            ci_arm,
+            onboarding,
+            backfill,
+            fts5,
+            cache,
+            u_license,
+            u_build,
+            u_merge,
+            u_deploy,
+        ) = (
+            &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7], &v[8], &v[9], &v[10], &v[11],
+            &v[12], &v[13], &v[14], &v[15], &v[16], &v[17],
+        );
+
+        println!("── English doc-level TRUE-UNRELATED pairs ──");
+        // Main band, measured 0.1273-0.3672 → pinned [0.12, 0.38]: a 0.38
+        // floor would NOT separate this band (its top edge survives).
+        let unrelated: [(&str, f32); 9] = [
+            ("auth-expiry×wal", cosine(auth_expiry, wal)),
+            ("transport-dec×dep-audit", cosine(transport_dec, dep_audit)),
+            ("ci-arm×backup-dec", cosine(ci_arm, backup_dec)),
+            ("onboarding×backfill", cosine(onboarding, backfill)),
+            ("wal×u-license", cosine(wal, u_license)),
+            ("wal×u-build", cosine(wal, u_build)),
+            ("nightly×u-merge", cosine(nightly, u_merge)),
+            ("cache×u-deploy", cosine(cache, u_deploy)),
+            ("cache×rrf-dec", cosine(cache, rrf_dec)), // designed weak-true, model-rejected (0.1955)
+        ];
+        for (label, c) in unrelated {
+            println!("unrelated {label}: {c:.4}");
+            assert!(
+                (0.12..=0.38).contains(&c),
+                "unrelated pair {label} = {c:.4} left the measured band 0.1273-0.3672 \
+                 (cache×rrf-dec measured 0.1955) — re-derive the English doc-level bands \
+                 and re-check the min_cosine decision"
+            );
+        }
+
+        // The one unrelated OUTLIER: same register, disjoint topics, still
+        // near-domain (measured 0.4668). Pinned per-pair like the Chinese
+        // near-domain windows — this pair alone fails the raise-to-0.38
+        // criterion (it overlaps the weak-true lower edge below).
+        let outlier = cosine(auth_refactor, nightly);
+        println!("unrelated outlier auth-refactor×nightly: {outlier:.4}");
+        assert!(
+            (0.42..=0.52).contains(&outlier),
+            "the same-register outlier auth-refactor×nightly measured 0.4668, got \
+             {outlier:.4} — re-derive the English doc-level bands"
+        );
+
+        println!("── English doc-level WEAK-TRUE pairs (same topic, different doc) ──");
+        // Measured 0.4279-0.5620 → pinned [0.42, 0.60]. The 0.42 lower edge
+        // is the criterion-A number: a raised floor must keep these pairs.
+        let weak_true: [(&str, f32); 5] = [
+            ("wal×nightly", cosine(wal, nightly)),
+            ("wal×backup-dec", cosine(wal, backup_dec)),
+            ("sqlite-dec×wal", cosine(sqlite_dec, wal)),
+            ("fts5×backfill", cosine(fts5, backfill)),
+            (
+                "auth-refactor×auth-expiry",
+                cosine(auth_refactor, auth_expiry),
+            ),
+        ];
+        for (label, c) in weak_true {
+            println!("weak-true {label}: {c:.4}");
+            assert!(
+                (0.42..=0.60).contains(&c),
+                "weak-true pair {label} = {c:.4} left the measured band 0.4279-0.5620 — \
+                 below 0.42 a raised min_cosine would DROP a real same-topic pair; \
+                 above 0.60 hints at register-level pseudo-similarity — re-derive"
+            );
+        }
     }
 
     /// N1 truncation accounting anchor, against the REAL tokenizer/model

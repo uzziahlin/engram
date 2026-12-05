@@ -224,6 +224,26 @@ pub fn golden_cases() -> Vec<GoldenCase> {
             "每天晚上自动备份数据",
             &["p-cjk-backup"],
         ),
+        // ── Cross-language cases: Chinese queries against ENGLISH-content
+        // memories (slice-3: cross-language recall is a NEW capability of
+        // the P2 multilingual model — same-topic EN×CN cosines measured
+        // 0.5479 / 0.4887, pinned in `retrieval::embedding`). Query texts
+        // stay in the anchor pairs' thematic system (DB lock/WAL growth,
+        // nightly backup) and deliberately carry the shared English
+        // tokens (`WAL`, `back up the database`): BM25 ranks through
+        // those, the semantic arm contributes the cross-language cosine —
+        // so the pure-BM25 baselines below stay honest AND the real-model
+        // baseline measures the semantic contribution on top.
+        case(
+            "crosslang-wal-growth",
+            "WAL 一直无限增长，从没 checkpoint 过",
+            &["f-wal-growth"],
+        ),
+        case(
+            "crosslang-nightly-backup",
+            "每天晚上自动备份数据 nightly checkpoint WAL",
+            &["p-nightly"],
+        ),
         // ── Global case: project_id="*" must surface hits from BOTH corpus
         // projects (measured order) with each hit carrying its owning
         // project (asserted in global_search_hits_carry_owner_project).
@@ -976,8 +996,23 @@ mod tests {
         // that threshold per-kind, zeroing common words in small kinds) — so
         // keep the corpus diverse when adding cases; scale behavior is
         // pinned separately by the scale_corpus_* tests below.
+        //
+        // Slice-3 update (2026-12, deliberate threshold change): the
+        // cross-language cases (crosslang-wal-growth / crosslang-nightly-
+        // backup — Chinese queries against ENGLISH-content memories) rank
+        // 2/3 under PURE BM25 (measured 2026-12: MRR 0.9551, NDCG 0.9647,
+        // hit@3 1.0). Their lexical bridge to the English docs is only the
+        // English tokens inside the query (`WAL`, `checkpoint`), while
+        // stray CJK per-char tokens (`一`, `数`, `据`, …) surface the
+        // Chinese near-neighbors above them — that is lexical retrieval
+        // being honest, not a regression, and the cross-language rank
+        // contract is carried by the SEMANTIC arm instead (pinned by
+        // real_model_golden_rank_baseline + the crosslang stub test
+        // below). The MRR floor moves 0.99 → 0.94 to absorb those two
+        // designed sub-1.0 ranks (one more rank-1→2 slip anywhere else
+        // still breaks it); NDCG and hit@3 floors are unchanged.
         let r = report();
-        assert!(r.mrr >= 0.99, "MRR regressed below 0.99: {}", r.mrr);
+        assert!(r.mrr >= 0.94, "MRR regressed below 0.94: {}", r.mrr);
         assert!(r.ndcg >= 0.95, "NDCG@5 regressed below 0.95: {}", r.ndcg);
         assert!(
             r.primary_hit_at_3 >= 0.99,
@@ -1548,6 +1583,12 @@ mod tests {
     const QUERY_LOG_TEXT: &str = "Wired the query log and adoption tracking into search\nEvery search now records its result ids; reading a memory later marks it adopted so rankings can learn from real usage";
     #[cfg(feature = "semantic")]
     const GRAPH_CACHE_TEXT: &str = "Vector cache reloads on PRAGMA data_version change\ncached embedding vectors are reloaded when another process commits, so a stale set never serves";
+    /// p-nightly's embedding text (procedural = workflow_name + "\n" +
+    /// steps joined by spaces), the English-content target of the
+    /// crosslang-nightly-backup case.
+    #[cfg(feature = "semantic")]
+    const NIGHTLY_TEXT: &str = "Nightly maintenance pass\nBack up the database Prune the \
+         query log past retention Consolidate duplicate memories Checkpoint the WAL";
     /// f-cjk-lock's embedding text (failure = incident + "\n" + root_cause),
     /// the pivot of the CJK paraphrase case — Chinese text through the same
     /// joins as the English consts above.
@@ -1835,6 +1876,58 @@ mod tests {
             Some(1),
             "the CJK rank-0 paraphrase target must hold primary rank, got {:?}",
             results.iter().map(|r| r.id.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    /// Cross-language twins of the two rank-0 paraphrase tests above: the
+    /// crosslang golden queries (Chinese) share a stub axis with their
+    /// ENGLISH-content targets' embedding texts (cosine rank 0), and each
+    /// target must hold primary rank 1 through the full fusion path. Pure
+    /// BM25 leaves these primaries at rank 2/3 — the query's lexical bridge
+    /// to the English doc is only the English tokens it carries, and stray
+    /// CJK per-char tokens surface the Chinese near-neighbors first (see
+    /// aggregate_quality_baseline's slice-3 note). The stub pins that a
+    /// PERFECT cross-language vector signal overrides that lexical noise
+    /// end to end; in production the real model's measured same-topic EN×CN
+    /// cosine (0.5479 / 0.4887, pinned in `retrieval::embedding`) is what
+    /// carries it, and real_model_golden_rank_baseline is the standing
+    /// witness.
+    #[cfg(feature = "semantic")]
+    #[test]
+    fn semantic_crosslang_shared_axis_holds_rank0() {
+        const CROSSLANG_WAL_QUERY: &str = "WAL 一直无限增长，从没 checkpoint 过";
+        const CROSSLANG_NIGHTLY_QUERY: &str = "每晚的例行任务会自动备份数据并 checkpoint WAL";
+        let provider = semantic_harness(QueryTargetEmbedder::new(&[
+            (WAL_GROWTH_TEXT, 0),
+            (CROSSLANG_WAL_QUERY, 0),
+            (NIGHTLY_TEXT, 1),
+            (CROSSLANG_NIGHTLY_QUERY, 1),
+        ]))
+        .unwrap();
+        let wal_results = provider
+            .search_core(CROSSLANG_WAL_QUERY, EVAL_PROJECT, None, &[], None, EVAL_K)
+            .unwrap();
+        assert_eq!(
+            rank_of(&wal_results, "f-wal-growth"),
+            Some(1),
+            "the cross-language rank-0 target must hold primary rank, got {:?}",
+            result_ids(&wal_results)
+        );
+        let nightly_results = provider
+            .search_core(
+                CROSSLANG_NIGHTLY_QUERY,
+                EVAL_PROJECT,
+                None,
+                &[],
+                None,
+                EVAL_K,
+            )
+            .unwrap();
+        assert_eq!(
+            rank_of(&nightly_results, "p-nightly"),
+            Some(1),
+            "the cross-language rank-0 target must hold primary rank, got {:?}",
+            result_ids(&nightly_results)
         );
     }
 
@@ -2245,10 +2338,13 @@ mod tests {
 
         // (label, text) — texts are the golden rows' REAL embedding texts
         // (failure = incident + "\n" + root_cause; procedural =
-        // workflow_name + "\n" + steps joined by spaces) and the
-        // pure-Chinese golden queries, exactly the pilot's corpus plus the
-        // paraphrase query and the first unrelated sentence (all six
-        // measured at 0% in the P2 harness run).
+        // workflow_name + "\n" + steps joined by spaces) and the golden
+        // queries: the pure-Chinese ones, the cross-language queries
+        // (Chinese × English-content targets, slice-3) and the mixed
+        // Chinese/English golden query — exactly the pilot's corpus plus
+        // the paraphrase query and the first unrelated sentence (all six
+        // measured at 0% in the P2 harness run; the slice-3 additions
+        // share that 0%).
         const ANCHOR_TEXTS: &[(&str, &str)] = &[
             (
                 "f-cjk-lock embedding text",
@@ -2268,6 +2364,15 @@ mod tests {
                 "unrelated 构建脚本句",
                 "构建脚本把静态检查和单测分开跑，提交前必须全部通过",
             ),
+            (
+                "crosslang query WAL 一直无限增长，从没 checkpoint 过",
+                "WAL 一直无限增长，从没 checkpoint 过",
+            ),
+            (
+                "crosslang query 每天晚上自动备份数据 nightly checkpoint WAL",
+                "每天晚上自动备份数据 nightly checkpoint WAL",
+            ),
+            ("mixed query release 发布流程", "release 发布流程"),
         ];
 
         for (label, text) in ANCHOR_TEXTS {
@@ -2353,6 +2458,180 @@ mod tests {
             );
         } else {
             println!("docs/: no near-pure-Chinese lines found (prose drift) — golden anchors carry the contract");
+        }
+    }
+
+    // ─── P2 recalibration: real-model golden rank baseline ───────────────
+
+    /// The golden set ranked by the REAL multilingual embedder through the
+    /// REAL pipeline (swap + reindex — the exact state a deployment reaches
+    /// after `engram reindex`), replacing the stub: the standing evidence
+    /// base for the P2 recalibration decisions (the `min_cosine` floor, the
+    /// S3-A knob default re-decision) and the monitoring baseline any future
+    /// model switch is judged against. Prints the FULL per-case rank table
+    /// (`--nocapture`), including every case's full top-5 so an unrelated
+    /// row sitting high is visible even where the assertions below (kept
+    /// deliberately loose, 防脆断) would not fire.
+    ///
+    /// Assertions (loose by design):
+    /// - the paraphrase-class and cjk-class cases — the ones whose primary
+    ///   carries little or no verbatim lexical overlap — rank ≤ 2: the real
+    ///   semantic arm must at least not LOSE them versus the pure-BM25
+    ///   baseline (MRR 1.000, aggregate_quality_baseline);
+    /// - the distractor cases' near-miss row must not WIN: the better
+    ///   target outranks it (negative control, "unrelated rows don't take
+    ///   the top");
+    /// - no case returns EMPTY: with the real model the min_cosine floor +
+    ///   BM25-arm gate must never produce the CJK-heavy fully-empty
+    ///   degradation (the 0.7-gate emptiness is a stub-orthogonal artifact;
+    ///   real embeddings give the CJK queries a real cosine arm — measured
+    ///   bands in `retrieval::embedding`).
+    ///
+    /// Known measured baseline, NOT asserted (visible in the table, judged
+    /// on each re-run): the exact ranks. One case measurably degrades under
+    /// the real model vs the pure-BM25 baseline — procedural-review
+    /// («code review 代码评审 checklist») primary rank 5 (baseline: 1),
+    /// displaced by e-query-log/p-release/p-incident — the one observed
+    /// instance of mixed-query fusion degradation and the concrete
+    /// monitoring point the S3-A knob's flip condition watches (see
+    /// `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`'s doc). A future model bump
+    /// is judged against THIS table.
+    #[cfg(feature = "semantic")]
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn real_model_golden_rank_baseline() {
+        let config = crate::config::SemanticConfig::default();
+        let dir = crate::mcp::embedding_service::model_dir(&config);
+        crate::retrieval::embedding::ensure_model(&config.model_id, &dir).unwrap();
+        let embedder =
+            crate::retrieval::embedding::CandleBertEmbedder::from_local(&dir, &config.model_id)
+                .unwrap();
+        let mut provider = harness(crate::config::Config::default()).unwrap();
+        provider.swap_embedder_for_test(Box::new(embedder));
+        provider.reindex_embeddings(None, false, false).unwrap();
+
+        let report = run_eval(&provider).unwrap();
+        println!(
+            "── real-model golden rank table ({} cases, model {}) ──",
+            report.case_count, config.model_id
+        );
+        for c in &report.cases {
+            println!(
+                "{:<30} primary_rank={:?} top5={:?}  «{}»",
+                c.case_id, c.primary_rank, c.ranked, c.query
+            );
+        }
+        println!(
+            "METRICS(real model) cases={} mrr={:.4} ndcg={:.4} hit@3={:.4}",
+            report.case_count, report.mrr, report.ndcg, report.primary_hit_at_3
+        );
+
+        // Loose class assertions (see doc above): the weak-lexical cases the
+        // semantic arm exists to carry.
+        for case_id in [
+            "paraphrase-ship-release",
+            "paraphrase-db-bloat",
+            "cjk-lock-direct",
+            "cjk-paraphrase-backup",
+        ] {
+            let c = report
+                .cases
+                .iter()
+                .find(|c| c.case_id == case_id)
+                .unwrap_or_else(|| panic!("case {case_id} missing from the report"));
+            assert!(
+                c.primary_rank.is_some_and(|r| r <= 2),
+                "{case_id} must rank ≤2 under the real model (measured {:?}, top5={:?}) — \
+                 the semantic arm lost a weak-lexical case it should carry",
+                c.primary_rank,
+                c.ranked
+            );
+        }
+        // Negative control: the distractor cases' near-miss row must not
+        // outrank the true target (measured: target 1 < near-miss 2).
+        for (case_id, target, near_miss) in [
+            (
+                "distractor-login-expiry",
+                "f-auth-expiry",
+                "e-auth-refactor",
+            ),
+            (
+                "distractor-bearer-auth",
+                "e-http-transport",
+                "e-auth-refactor",
+            ),
+        ] {
+            let c = report
+                .cases
+                .iter()
+                .find(|c| c.case_id == case_id)
+                .unwrap_or_else(|| panic!("case {case_id} missing from the report"));
+            let target_rank = c.ranked.iter().position(|id| id == target);
+            let miss_rank = c.ranked.iter().position(|id| id == near_miss);
+            assert!(
+                target_rank.is_some_and(|r| r <= 3)
+                    && miss_rank.is_none_or(|miss| target_rank.unwrap() < miss),
+                "{case_id}: the near-miss row must not win (measured target rank 1 < \
+                 near-miss rank 2), got target {target_rank:?} vs near-miss {miss_rank:?}: \
+                 {:?}",
+                c.ranked
+            );
+        }
+        // Cross-language cases (Chinese query × English-content doc): the
+        // real cross-language cosine (0.5479 / 0.4887 measured) is REAL but
+        // WEAK next to the same-language Chinese paraphrase band (0.72+),
+        // so the English target rides the vector arm in BEHIND the Chinese
+        // near-neighbors. Measured: crosslang-wal-growth rank 2;
+        // crosslang-nightly-backup rank 5 (p-cjk-backup — the 0.72
+        // same-language paraphrase — outranks it by design of the model, not
+        // a defect). The contract: cross-language recall EXISTS — the
+        // English-content target must surface at all (the MiniLM-era arm
+        // measured cross-language pairs near-orthogonal, below the floor:
+        // nothing surfaced) — and the stronger signal also holds top-3.
+        for (case_id, target) in [
+            ("crosslang-wal-growth", "f-wal-growth"),
+            ("crosslang-nightly-backup", "p-nightly"),
+        ] {
+            let c = report
+                .cases
+                .iter()
+                .find(|c| c.case_id == case_id)
+                .unwrap_or_else(|| panic!("case {case_id} missing from the report"));
+            assert!(
+                c.ranked.iter().any(|id| id == target),
+                "{case_id}: the English-content target {target} must surface under the real \
+                 model (cross-language recall exists), got {:?}",
+                c.ranked
+            );
+        }
+        let wal_case = report
+            .cases
+            .iter()
+            .find(|c| c.case_id == "crosslang-wal-growth")
+            .unwrap();
+        assert!(
+            wal_case.primary_rank.is_some_and(|r| r <= 3),
+            "crosslang-wal-growth must hold a top-3 rank under the real model (measured 2), \
+             got {:?}: {:?}",
+            wal_case.primary_rank,
+            wal_case.ranked
+        );
+        for c in &report.cases {
+            assert!(
+                !c.ranked.is_empty(),
+                "case {} (query «{}») returned EMPTY under the real model — the fusion \
+                 gates must not reproduce the CJK-heavy fully-empty degradation",
+                c.case_id,
+                c.query
+            );
+            assert!(
+                c.primary_rank.is_some(),
+                "case {} (query «{}») lost its primary entirely under the real model: \
+                 ranked={:?}",
+                c.case_id,
+                c.query,
+                c.ranked
+            );
         }
     }
 }

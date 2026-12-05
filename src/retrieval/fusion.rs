@@ -160,16 +160,24 @@ pub const CJK_GATE_TRIGGER_RATIO: f32 = 0.1;
 ///   -0.03–0.13, every one below the floor), so disabling the arm lost no
 ///   cross-language recall — there was none to lose.
 ///
-/// P2 status (2026-12): the default model switched to
-/// paraphrase-multilingual-MiniLM-L12-v2, which restores a real Chinese
-/// signal band — query-level unrelated 5/6 below the floor (-0.0587-0.2397),
-/// paraphrase 0.7242-0.7667, the verbatim inversion FIXED (0.7467 >
-/// 0.4347), cross-language pairs strongly non-orthogonal (0.5479 /
-/// 0.4887); only the doc-level unrelated band (0.17-0.34) still sits
-/// partially above the floor (all pinned by the anchor test). The knob
-/// therefore stays OPT-IN with `None` = default (bit-for-bit unchanged),
-/// and its default value is re-decided by the P2 gate-recalibration slice
-/// against the new bands.
+/// P2 decision (2026-12, the recalibration slice): the default model
+/// switched to paraphrase-multilingual-MiniLM-L12-v2, which restores a real
+/// Chinese signal band — query-level unrelated 5/6 below the floor
+/// (-0.0587-0.2397), paraphrase 0.7242-0.7667, the verbatim inversion
+/// FIXED (0.7467 > 0.4347), cross-language pairs strongly non-orthogonal
+/// (0.5479 / 0.4887); only the doc-level unrelated band (0.17-0.34) still
+/// sits partially above the floor (all pinned by the anchor test). On that
+/// evidence the default-value re-decision LANDED: the knob stays `None` =
+/// default (bit-for-bit unchanged) — with the arm now carrying a real
+/// signal, disabling it would LOSE paraphrase and cross-language recall
+/// instead of filtering noise. Standing monitor: the real-model golden
+/// rank baseline (`retrieval::eval::real_model_golden_rank_baseline`, 26
+/// cases, all non-empty). Flip trigger: PURE-Chinese queries' fused top-k
+/// measurably degrading against the BM25-only ranking on that baseline
+/// re-opens this default; the measured repair shape is this knob +
+/// `cjk_bm25_arm_gate` together (the one observed degradation so far is a
+/// MIXED-query fusion effect — procedural-review rank 5 vs baseline 1 —
+/// which this 0.9-ratio knob deliberately does not touch).
 ///
 /// Why 0.9: the pure-Chinese golden queries measure ratio 1.0 and are
 /// exactly the shape the measurement indicts, while the mixed golden
