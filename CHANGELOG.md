@@ -5,6 +5,12 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.1] - 2026-12-05
+
+### Security
+- **Dependency hygiene batch** — the RustSec advisory-DB update hit 19 advisories on the existing tree (no code change in this release; lockfile/manifests only). Fixed at the lockfile level: `anyhow` 1.0.105 (RUSTSEC-2026-0190), `crossbeam-epoch` 0.9.21 (RUSTSEC-2026-0204), `h2` 0.4.21 (RUSTSEC-2026-0258), `rustls` 0.23.48 (RUSTSEC-2026-0285/0346/0348/0349), `url` 2.5.9 (RUSTSEC-2026-0592), `webpki-roots`/`webpki-root-certs` 1.0.12 (RUSTSEC-2026-0381/0383), `zstd` 0.13.6 / `zstd-safe` 7.4.2 / `zstd-sys` 2.2.0 (RUSTSEC-2026-0391/0398/0403/0410).
+- **`deny.toml` ignores with rationale (12)**: unmaintained ×3 (chrono — direct dep, jiff migration queued as its own batch; fxhash via jieba-rs; paste via gemm/candle); zip ×8 (the ≥9.0 fix is blocked by candle-core's `^7` version req — follows candle upstream; engram never calls zip itself); libsqlite3-sys bundled-SQLite <3.54.0 (RUSTSEC-2026-0459 — local-only attack vector requiring the victim to open an attacker-crafted `db`+`-wal` pair, outside the single-user local-first threat model; the fix needs rusqlite 0.41 + MSRV 1.89 and is queued as a separate batch).
+
 ## [0.13.0] - 2026-12-05
 
 > **P2 complete — the semantic arm's default embedding model switches to the multilingual MiniLM** (`sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2`), repairing the Chinese vector arm end to end and adding cross-language recall. Upgrading requires a full `engram reindex` (existing vectors were produced by the old model).

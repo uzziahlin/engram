@@ -9,7 +9,33 @@ all-features = true
 # Fail CI on any active RustSec advisory affecting dependencies.
 db-urls = ["https://github.com/rustsec/advisory-db"]
 version = 2
-ignore = []
+# 2026-12-05 依赖卫生批（v0.13.1）：advisory-db 更新后命中 19 条，其中 8 条已用
+# `cargo update` 锁文件级修复（anyhow/crossbeam-epoch/h2/rustls/url/webpki-roots×2/
+# zstd×3）；以下为无锁文件级修复的留痕。每条含：为何不修 + 复查条件。
+ignore = [
+    # chrono unmaintained（直接依赖）：官方建议迁 jiff/time，属 API 迁移批——
+    # 复查条件：engram 迁移 jiff 时移除本条（BACKLOG「chrono→jiff 迁移批」在案）。
+    "RUSTSEC-2026-0543",
+    # fxhash unmaintained（jieba-rs 传递）：上游 jieba-rs 未替换，engram 侧无可动。
+    "RUSTSEC-2025-0057",
+    # paste unmaintained（gemm/candle 传递）：宏库无运行时面，跟随 candle 上游。
+    "RUSTSEC-2024-0436",
+    # zip 7 条（candle-core 传递，7.4.0 是 candle ^7 req 的上限）：修复需 zip ≥9.0，
+    # 被 candle 版本 req 钉死——跟随 candle 上游升级后重评；engram 自身不调用 zip。
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0546",
+    "RUSTSEC-2026-0547",
+    "RUSTSEC-2026-0548",
+    # bundled SQLite <3.54.0 页缓存未初始化内存（纯本地攻击向量：需受害者打开
+    # 攻击者构造的 db+wal 文件对；engram 单用户本地-first 威胁模型内自建库，
+    # 不打开外来库文件）。修复需 rusqlite 0.41 + libsqlite3-sys 0.39 + MSRV
+    # 1.89 级联——独立批次（BACKLOG 在案），不混入锁文件卫生批。
+    "RUSTSEC-2026-0459",
+]
 
 [licenses]
 # engram is MIT. Allow only permissive licenses; copyleft (GPL/AGPL/LGPL)
