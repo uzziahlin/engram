@@ -5,6 +5,13 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.2] - 2026-12-06
+
+### Fixed
+- **CI Test job green again (environment-drift fix, no product change)**: two long-standing main-CI-only failures, both caused by CI environment updates and unrelated to any code diff —
+  1. **Supply-chain audit**: the cargo-deny CLI installed by `cargo-deny-action@v2` dropped/repurposed the `check` subcommand (`invalid value 'check' for '[WHICH]...'`), so `arguments: --all-features check advisories licenses bans` stopped parsing. The check sections are now passed directly (`--all-features advisories licenses bans`).
+  2. **Test (integration step)**: the black-box suite's 2.5A ingests commits from `$REPO_ROOT` — actions/checkout's default **shallow clone** (depth=1) makes the git collector's revwalk fail (`An object with id … could not be found`), and the non-JSON error text crashed the suite's `jq` parse (exit 5). The Test job now checks out with `fetch-depth: 0` (full history is what "ingest from the real repo" semantically needs), and the suite's 2.5A `jq` call no longer aborts under `set -e` — a non-JSON tool text now lands in the assertion's `actual=` instead of killing the job.
+
 ## [0.13.1] - 2026-12-05
 
 ### Security

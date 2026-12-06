@@ -344,10 +344,11 @@ TEXT=$(extract_text "$RESP")
 assert_eq "2.4B 空步骤列表创建成功" "$TEXT" ".status" '"created"'
 
 subsection "2.5 ingest_commits"
-# 用例 A - 从真实仓库摄取
+# 用例 A - 从真实仓库摄取（TEXT 非 JSON（如业务 error 文本）时 jq 失败不得击穿
+# set -e——落 assert_fail 路径，非 JSON 的具体文本在 actual= 里可见）
 RESP=$(mcp_call '{"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"ingest_commits","arguments":{"project_id":"test-project","repo_path":"'"$REPO_ROOT"'","count":5}}}')
 TEXT=$(extract_text "$RESP")
-INGESTED=$(echo "$TEXT" | jq -r '.ingested')
+INGESTED=$(echo "$TEXT" | jq -r '.ingested' 2>/dev/null || echo "非JSON:$TEXT")
 if [ "$INGESTED" -ge 1 ] 2>/dev/null; then
     assert_pass "2.5A-a ingested >= 1 (actual=$INGESTED)"
 else

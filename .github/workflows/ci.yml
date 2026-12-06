@@ -45,7 +45,13 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     steps:
+      # Full history: the black-box suite's 2.5A ingests commits from
+      # $REPO_ROOT — actions/checkout's default shallow clone (depth=1) makes
+      # the git collector's revwalk fail ("object could not be found"), which
+      # used to crash the suite's jq parsing (exit 5) on every run.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
@@ -119,4 +125,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          arguments: --all-features check advisories licenses bans
+          # Newer cargo-deny removed the `check` subcommand (WHAT is now the
+          # default; `check` lands in [WHICH] and errors out) — pass the check
+          # sections directly.
+          arguments: --all-features advisories licenses bans
