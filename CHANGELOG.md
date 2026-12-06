@@ -5,6 +5,14 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.13.3] - 2026-12-07
+
+### Fixed
+- **Supply-chain audit job green again (follow-up to 0.13.2)**: the v0.13.2 audit fix misdiagnosed the mechanism. The real one: `cargo-deny-action@v2` composes the final CLI as `<arguments> <command>` and silently appends its DEFAULT command (`check`) after the arguments — so `check` inside the arguments string duplicated into `[WHICH]` ("invalid value 'check'", the 0.13.0-era failure), while dropping it left a section name in the required `<COMMAND>` position ("unrecognized subcommand 'advisories'", 0.13.2's failure). The invocation is now `command: check` + `arguments: --all-features` — verified locally against the exact composed form (advisories/bans/licenses/sources all ok).
+
+### Security
+- **License allowlist completes its first-ever real run** (all previous runs crashed before reaching the checks): two ecosystem-conventional licenses on transitive deps are now explicitly allowed with rationale — MPL-2.0 (`option-ext` via dirs→hf-hub; weak file-level copyleft, standard Rust-ecosystem allowlist item) and CDLA-Permissive-2.0 (`webpki-roots`/`webpki-root-certs`, the Mozilla root-store data license rustls projects routinely allow). Zero product code change.
+
 ## [0.13.2] - 2026-12-06
 
 ### Fixed

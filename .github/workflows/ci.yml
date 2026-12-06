@@ -125,7 +125,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
-          # Newer cargo-deny removed the `check` subcommand (WHAT is now the
-          # default; `check` lands in [WHICH] and errors out) — pass the check
-          # sections directly.
-          arguments: --all-features advisories licenses bans
+          # The action composes the final CLI as `<arguments> <command>` — its
+          # DEFAULT command is `check`, which it silently appends AFTER the
+          # arguments. With check embedded in the arguments string that
+          # duplicates into [WHICH] ("invalid value 'check'"), and with check
+          # dropped from the arguments the leading section name lands in the
+          # required <COMMAND> position ("unrecognized subcommand"). Keep
+          # `check` solely as the command input; arguments carry only flags.
+          command: check
+          arguments: --all-features

@@ -55,6 +55,13 @@ allow = [
     "Unlicense",
     "Unicode-DFS-2016",
     "Unicode-3.0",
+    # 2026-12-07（v0.13.3）：licenses 检查首次真正运行（此前 cargo-deny CLI 漂移
+    # 使 audit job 一直没跑到检查本体）暴露的两项生态惯例许可——均为传递依赖：
+    # option-ext（MPL-2.0，dirs→hf-hub 链）：弱文件级 copyleft，Rust 生态标准白名单项；
+    # webpki-roots / webpki-root-certs（CDLA-Permissive-2.0，rustls 信任锚数据）：
+    # Mozilla 根证书库数据的宽松数据许可，rustls 生态项目普遍放行。
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
 
