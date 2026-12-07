@@ -29,7 +29,12 @@ impl MemoryRepository {
                 b.len()
             );
         }
-        b.chunks_exact(4)
+        // clippy 1.100 chunks_exact_to_as_chunks（CI stable 滚动暴露；本地 1.95
+        // 无此 lint）：常量块长的 chunks_exact 用 as_chunks::<4> 替代（1.88 稳定，
+        // MSRV 1.89 兼容）。
+        b.as_chunks::<4>()
+            .0
+            .iter()
             .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
             .collect()
     }
