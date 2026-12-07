@@ -23,7 +23,7 @@ impl MemoryRepository {
     /// logged and its trailing bytes dropped — silently keeping them would
     /// yield a wrong-dimension vector whose cosine is always 0.
     fn blob_to_vec(b: &[u8]) -> Vec<f32> {
-        if b.len() % 4 != 0 {
+        if !b.len().is_multiple_of(4) {
             tracing::warn!(
                 "embedding blob has {} bytes (not f32-aligned); truncating",
                 b.len()

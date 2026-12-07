@@ -5,6 +5,18 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.0] - 2026-12-07
+
+> **Dependency milestone: rusqlite 0.41 / bundled SQLite 3.54.1 / MSRV 1.89** — closes the RUSTSEC-2026-0459 ignore that v0.13.1 queued as a separate batch.
+
+### Changed
+- **rusqlite 0.31 → 0.41.1, r2d2_sqlite 0.24 → 0.36.0, `libsqlite3-sys` → 0.39.1 (bundled SQLite 3.54.1)** — the RUSTSEC-2026-0459 patched line; the deny.toml ignore is removed with its re-check condition documented in place (re-add if `libsqlite3-sys` ever regresses below 0.39). The API migration measured at seven mechanical `limit as i64` parameter bindings (rusqlite 0.32 removed the `usize` `ToSql` impl), matching the repo's existing precedent — zero semantic change.
+- **MSRV 1.85 → 1.89** (rusqlite 0.41 declares 1.89): Cargo.toml `rust-version`, the CI msrv matrix, and the README badge/text all updated.
+- **Golden-set real-model baseline re-run after the SQLite 3.53 → 3.54 bump: MRR 0.9192 / NDCG 0.9275 / hit@3 0.9231 — digit-for-digit identical** to the v0.13.0 record (26 cases): the batch's only behavioral risk surface measured zero drift. Full verification chain green (check/clippy/test/test-features/deny four-ok/release build/black-box 165 PASS).
+
+### Security
+- **`serde_json` 1.0.157** (lockfile): RUSTSEC-2026-0649 (RawValue deserialization skips JSON validation) / RUSTSEC-2026-0650 (stack overflow on untrusted input) — the advisory-db refresh landed mid-batch; fixed at the lockfile level per the v0.13.1 hygiene practice, no ignore entries needed.
+
 ## [0.13.3] - 2026-12-07
 
 ### Fixed

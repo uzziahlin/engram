@@ -371,7 +371,7 @@ impl MemoryRepository {
              ORDER BY mid \
              LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![file_name, project_id, limit], |row| {
+        let rows = stmt.query_map(params![file_name, project_id, limit as i64], |row| {
             Ok(RelatedMemory {
                 memory_type: row.get(0)?,
                 id: row.get(1)?,

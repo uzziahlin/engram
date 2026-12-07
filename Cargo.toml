@@ -1,8 +1,8 @@
 [package]
 name = "engram"
-version = "0.13.3"
+version = "0.14.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "A local-first memory system for AI coding agents — persistent engineering knowledge via MCP"
 license = "MIT"
 readme = "README.md"
@@ -32,7 +32,7 @@ jieba = ["dep:jieba-rs"]
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.31", features = ["bundled", "column_decltype", "backup"] }
+rusqlite = { version = "0.41", features = ["bundled", "column_decltype", "backup"] }
 # gix (pure-Rust git) replaces git2 to eliminate dynamic linking of
 # openssl/libssh2/libz — keeps the release binary self-contained and portable.
 gix = { version = "0.83", default-features = false, features = ["blob-diff", "sha1"] }
@@ -45,7 +45,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 toml = "0.8"
 dirs = "5"
 r2d2 = "0.8.10"
-r2d2_sqlite = "0.24"
+r2d2_sqlite = "0.36"
 # SHA-256 of project ids for the unified FTS table's MATCH filter column:
 # a fixed-length [0-9a-f] token that survives the tokenizer untouched.
 sha2 = "0.10"

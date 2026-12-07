@@ -1597,7 +1597,7 @@ impl MemoryRepository {
         );
         let conn = self.conn()?;
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![project_id, limit], |row| {
+        let rows = stmt.query_map(params![project_id, limit as i64], |row| {
             Ok(ArchivedRow {
                 id: row.get(0)?,
                 memory_type: kind.as_str().to_string(),
@@ -1657,7 +1657,7 @@ impl MemoryRepository {
              WHERE project_id = ?1 AND created_at >= ?2 \
              GROUP BY query ORDER BY cnt DESC, last_at DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![project_id, since, limit], |row| {
+        let rows = stmt.query_map(params![project_id, since, limit as i64], |row| {
             Ok(QueryStatRow {
                 query: row.get(0)?,
                 count: row.get(1)?,
@@ -2010,7 +2010,7 @@ impl MemoryRepository {
              ORDER BY created_at DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![project_id, limit], |row| {
+        let rows = stmt.query_map(params![project_id, limit as i64], |row| {
             Ok(FailureMemory {
                 id: row.get(0)?,
                 project_id: row.get(1)?,
@@ -2046,7 +2046,7 @@ impl MemoryRepository {
              ORDER BY created_at DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![project_id, limit], |row| {
+        let rows = stmt.query_map(params![project_id, limit as i64], |row| {
             Ok(DecisionMemory {
                 id: row.get(0)?,
                 project_id: row.get(1)?,
@@ -2247,7 +2247,7 @@ impl MemoryRepository {
              ORDER BY importance DESC, created_at DESC
              LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![project_id, limit], |row| {
+        let rows = stmt.query_map(params![project_id, limit as i64], |row| {
             Ok(ProceduralMemory {
                 id: row.get(0)?,
                 project_id: row.get(1)?,
@@ -2761,7 +2761,7 @@ impl MemoryRepository {
              LIMIT ?2",
             Self::RAW_SESSION_IMPORT_WHERE
         ))?;
-        let rows = stmt.query_map(params![project_id, limit], |row| {
+        let rows = stmt.query_map(params![project_id, limit as i64], |row| {
             Ok(EpisodicMemory {
                 id: row.get(0)?,
                 project_id: row.get(1)?,

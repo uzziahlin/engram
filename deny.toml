@@ -30,11 +30,9 @@ ignore = [
     "RUSTSEC-2026-0546",
     "RUSTSEC-2026-0547",
     "RUSTSEC-2026-0548",
-    # bundled SQLite <3.54.0 页缓存未初始化内存（纯本地攻击向量：需受害者打开
-    # 攻击者构造的 db+wal 文件对；engram 单用户本地-first 威胁模型内自建库，
-    # 不打开外来库文件）。修复需 rusqlite 0.41 + libsqlite3-sys 0.39 + MSRV
-    # 1.89 级联——独立批次（BACKLOG 在案），不混入锁文件卫生批。
-    "RUSTSEC-2026-0459",
+    # bundled SQLite <3.54.0 页缓存未初始化内存：已由 v0.14.0 升级批修复
+    # （rusqlite 0.41 / libsqlite3-sys 0.39.1 / bundled SQLite 3.54.1）。
+    # 复查条件：锁文件中 libsqlite3-sys 回退到 <0.39 时重新加回本条。
 ]
 
 [licenses]
