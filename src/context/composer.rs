@@ -131,8 +131,9 @@ fn is_chinese_char(ch: char) -> bool {
 
 /// Format a Unix timestamp as a human-readable date.
 fn format_timestamp(ts: i64) -> String {
-    chrono::DateTime::from_timestamp(ts, 0)
-        .map(|dt| dt.format("%Y-%m-%d").to_string())
+    jiff::Timestamp::from_second(ts)
+        .ok()
+        .map(|t| t.strftime("%Y-%m-%d").to_string())
         .unwrap_or_else(|| ts.to_string())
 }
 
@@ -418,5 +419,19 @@ mod tests {
             "超过 1 的分数应 clamp 到 1.00，实际：{context}"
         );
         assert!(!context.contains("score: 1.50"), "不应原样输出 1.50");
+    }
+
+    #[test]
+    fn test_format_timestamp_epoch_zero() {
+        // Unix epoch 起点：0 秒格式化为 UTC 的 1970-01-01。
+        assert_eq!(format_timestamp(0), "1970-01-01");
+    }
+
+    #[test]
+    fn test_format_timestamp_out_of_range_falls_back_to_bare_number() {
+        // 超出表示范围的秒数（±9999 年之外）无法格式化为日期，兜底输出裸
+        // 数字——与前实现的时间库 None 分支行为对等；负向路径取 i64::MIN。
+        assert_eq!(format_timestamp(i64::MAX), i64::MAX.to_string());
+        assert_eq!(format_timestamp(i64::MIN), i64::MIN.to_string());
     }
 }

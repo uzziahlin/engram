@@ -158,7 +158,7 @@ pub fn milestone_memories(
     // the dedup key for re-ingest, so dropping hashes would break idempotency.
     let event_refs: Vec<&CommitEvent> = events.iter().collect();
     let milestones = crate::collectors::git_collector::cluster_by_theme(&event_refs, usize::MAX);
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
 
     const MAX_FILES: usize = 50;
     const MAX_SUBJECTS: usize = 30;

@@ -1806,7 +1806,7 @@ fn timeline_output(
 #[test]
 fn timeline_groups_all_types_per_day_most_recent_first() {
     let provider = make_provider();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let today = now - 60;
     let yesterday = now - 86_400 - 60;
 
@@ -1837,13 +1837,13 @@ fn timeline_groups_all_types_per_day_most_recent_first() {
     let events = out["events"].as_array().unwrap();
     assert_eq!(events.len(), 2, "one row per active day");
     // Most recent day first.
-    let today_str = chrono::DateTime::from_timestamp(today, 0)
+    let today_str = jiff::Timestamp::from_second(today)
         .unwrap()
-        .format("%Y-%m-%d")
+        .strftime("%Y-%m-%d")
         .to_string();
-    let yesterday_str = chrono::DateTime::from_timestamp(yesterday, 0)
+    let yesterday_str = jiff::Timestamp::from_second(yesterday)
         .unwrap()
-        .format("%Y-%m-%d")
+        .strftime("%Y-%m-%d")
         .to_string();
     assert_eq!(events[0]["day"], today_str.as_str());
     assert_eq!(events[1]["day"], yesterday_str.as_str());
@@ -1866,7 +1866,7 @@ fn timeline_groups_all_types_per_day_most_recent_first() {
 #[test]
 fn timeline_memory_type_filter_keeps_shape_zeroes_others() {
     let provider = make_provider();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let today = now - 60;
     for (kind, id) in [
         (MemoryKind::Episodic, "e1"),
@@ -1891,7 +1891,7 @@ fn timeline_memory_type_filter_keeps_shape_zeroes_others() {
 #[test]
 fn timeline_until_bounds_the_window_end() {
     let provider = make_provider();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     let inside = now - 3_600;
     let far = now + 5 * 86_400; // 5 days out — always a different UTC day.
     seed_timeline_memory(
@@ -1936,7 +1936,7 @@ fn timeline_until_bounds_the_window_end() {
 #[test]
 fn timeline_excludes_archived_memories() {
     let provider = make_provider();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     seed_timeline_memory(
         provider.repo_for_test(),
         MemoryKind::Episodic,
@@ -2292,7 +2292,7 @@ fn test_consolidate_memories_tool_dry_run() {
     // duplicates at write time, but consolidation must still clean up exact
     // dups written before that guard existed (legacy stores, repo-level writers).
     for i in 0..2 {
-        let now = chrono::Utc::now().timestamp() + i;
+        let now = jiff::Timestamp::now().as_second() + i;
         provider
             .repo_for_test()
             .create_episodic(&crate::models::EpisodicMemory {
@@ -2652,7 +2652,7 @@ fn seed_session_import(
 #[test]
 fn distill_backlog_lists_raw_oldest_first_and_excludes_distilled() {
     let provider = make_provider();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     seed_session_import(
         provider.repo_for_test(),
         "raw-old",
@@ -2721,7 +2721,7 @@ fn distill_backlog_lists_raw_oldest_first_and_excludes_distilled() {
 #[test]
 fn distill_backlog_respects_limit() {
     let provider = make_provider();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     for (i, id) in ["a", "b", "c"].iter().enumerate() {
         seed_session_import(
             provider.repo_for_test(),
@@ -2762,7 +2762,7 @@ fn distill_backlog_empty_returns_zero_total() {
 #[test]
 fn test_jsonrpc_distill_backlog_roundtrip() {
     let provider = make_provider();
-    let now = chrono::Utc::now().timestamp();
+    let now = jiff::Timestamp::now().as_second();
     seed_session_import(
         provider.repo_for_test(),
         "raw",

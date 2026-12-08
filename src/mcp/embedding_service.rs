@@ -171,7 +171,7 @@ impl EmbeddingService {
             if let Some(embedder) = slot.embedder.clone() {
                 return Some(embedder);
             }
-            if chrono::Utc::now().timestamp() < slot.next_retry_at {
+            if jiff::Timestamp::now().as_second() < slot.next_retry_at {
                 return None; // a recent init failed: back off instead of retrying
             }
         }
@@ -184,14 +184,14 @@ impl EmbeddingService {
             return Some(embedder);
         }
         // …or failed and armed the backoff while we were queued.
-        if chrono::Utc::now().timestamp() < slot.next_retry_at {
+        if jiff::Timestamp::now().as_second() < slot.next_retry_at {
             return None;
         }
         let initialized = Self::init_embedder(&self.lazy_config);
         if initialized.is_none() {
             // Failed: back off instead of re-attempting (and re-fetching) on
             // every search call.
-            slot.next_retry_at = chrono::Utc::now().timestamp() + RETRY_INTERVAL_SECS;
+            slot.next_retry_at = jiff::Timestamp::now().as_second() + RETRY_INTERVAL_SECS;
         }
         slot.embedder = initialized;
         slot.embedder.clone()

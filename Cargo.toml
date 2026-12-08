@@ -1,6 +1,6 @@
 [package]
 name = "engram"
-version = "0.14.0"
+version = "0.14.1"
 edition = "2021"
 rust-version = "1.89"
 description = "A local-first memory system for AI coding agents — persistent engineering knowledge via MCP"
@@ -37,7 +37,7 @@ rusqlite = { version = "0.41", features = ["bundled", "column_decltype", "backup
 # openssl/libssh2/libz — keeps the release binary self-contained and portable.
 gix = { version = "0.83", default-features = false, features = ["blob-diff", "sha1"] }
 uuid = { version = "1", features = ["v4"] }
-chrono = "0.4"
+jiff = "1.1"
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"

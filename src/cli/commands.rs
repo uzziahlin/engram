@@ -26,7 +26,7 @@ fn load_config() -> Result<Config> {
 }
 
 fn now_ts() -> i64 {
-    chrono::Utc::now().timestamp()
+    jiff::Timestamp::now().as_second()
 }
 
 /// Print JSON output to stdout.
@@ -1456,7 +1456,7 @@ pub fn backup(args: &[String]) -> Result<()> {
     };
     std::fs::create_dir_all(&out_dir)?;
 
-    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S").to_string();
     let dest = out_dir.join(format!("memory-{stamp}.db"));
     {
         let repo = open_repo(&config)?;

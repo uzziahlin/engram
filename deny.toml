@@ -13,9 +13,9 @@ version = 2
 # `cargo update` 锁文件级修复（anyhow/crossbeam-epoch/h2/rustls/url/webpki-roots×2/
 # zstd×3）；以下为无锁文件级修复的留痕。每条含：为何不修 + 复查条件。
 ignore = [
-    # chrono unmaintained（直接依赖）：官方建议迁 jiff/time，属 API 迁移批——
-    # 复查条件：engram 迁移 jiff 时移除本条（BACKLOG「chrono→jiff 迁移批」在案）。
-    "RUSTSEC-2026-0543",
+    # chrono unmaintained（RUSTSEC-2026-0543，直接依赖）：已由 v0.14.1 迁移批修复
+    # （chrono→jiff 1.1，Cargo.toml 依赖清单已摘除 chrono，锁文件已重解析）。
+    # 复查条件：Cargo.toml 重新引入 chrono 时加回本条。
     # fxhash unmaintained（jieba-rs 传递）：上游 jieba-rs 未替换，engram 侧无可动。
     "RUSTSEC-2025-0057",
     # paste unmaintained（gemm/candle 传递）：宏库无运行时面，跟随 candle 上游。

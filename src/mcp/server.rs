@@ -494,7 +494,7 @@ impl DefaultMemoryProvider {
             query,
             result_ids,
             memory_type,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
         )
     }
 
@@ -531,7 +531,7 @@ impl DefaultMemoryProvider {
             vec![MemoryIntent::General]
         };
         let plan = self.planner.plan(&intents);
-        let now_ts = chrono::Utc::now().timestamp();
+        let now_ts = jiff::Timestamp::now().as_second();
 
         // Filters shrink the candidate set post-retrieval, so over-fetch when
         // any is present to keep result counts useful, then truncate to limit.
@@ -680,7 +680,7 @@ impl DefaultMemoryProvider {
 impl MemoryToolProvider for DefaultMemoryProvider {
     fn search_memory(&self, input: SearchMemoryInput) -> Result<serde_json::Value> {
         let limit = clamp_limit(input.limit, self.config.retrieval.default_limit);
-        let now_ts = chrono::Utc::now().timestamp();
+        let now_ts = jiff::Timestamp::now().as_second();
 
         let results = self.search_core(
             &input.query,
@@ -809,7 +809,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
                 &input.project_id,
                 fetched_id,
                 kind.as_str(),
-                chrono::Utc::now().timestamp(),
+                jiff::Timestamp::now().as_second(),
                 24 * 3600,
             ) {
                 tracing::warn!("adoption tracking failed: {e}");
@@ -877,7 +877,8 @@ impl MemoryToolProvider for DefaultMemoryProvider {
             None => None,
         };
         let repo = self.lock_repo();
-        let since = chrono::Utc::now().timestamp() - clamp_days(input.days).saturating_mul(86400);
+        let since =
+            jiff::Timestamp::now().as_second() - clamp_days(input.days).saturating_mul(86400);
         let rows = repo.timeline(&input.project_id, since, input.until, kind)?;
         let events: Vec<serde_json::Value> = rows
             .iter()
@@ -913,7 +914,8 @@ impl MemoryToolProvider for DefaultMemoryProvider {
     fn query_stats(&self, input: QueryStatsInput) -> Result<serde_json::Value> {
         let repo = self.lock_repo();
         let limit = clamp_limit(input.limit, self.config.retrieval.default_limit);
-        let since = chrono::Utc::now().timestamp() - clamp_days(input.days).saturating_mul(86400);
+        let since =
+            jiff::Timestamp::now().as_second() - clamp_days(input.days).saturating_mul(86400);
         let rows = repo.query_stats(&input.project_id, since, limit)?;
         let queries: Vec<serde_json::Value> = rows
             .iter()
@@ -968,7 +970,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
 
     fn session_brief(&self, input: SessionBriefInput) -> Result<serde_json::Value> {
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
 
         let decisions: Vec<_> = repo
             .list_recent_decisions(&input.project_id, 8)?
@@ -1167,7 +1169,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
         // Backlog pages are read top-down by the distill agent — a bound an
         // order of magnitude below search_memory's keeps the response small.
         let limit = input.limit.unwrap_or(10).clamp(1, 50);
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let (items, total) = repo.list_distill_backlog(&input.project_id, limit)?;
         let items: Vec<_> = items
             .iter()
@@ -1254,7 +1256,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
             );
         }
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let id = uuid::Uuid::new_v4().to_string();
 
         let memory = EpisodicMemory {
@@ -1310,7 +1312,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
 
     fn create_decision(&self, input: CreateDecisionInput) -> Result<serde_json::Value> {
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
 
         // Fail fast BEFORE any write: a bad `supersedes` id must not leave a
         // committed decision behind with the chain broken (the old two-step
@@ -1414,7 +1416,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
             anyhow::bail!("severity must be between 1 and 5, got {}", input.severity);
         }
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let id = uuid::Uuid::new_v4().to_string();
 
         let memory = FailureMemory {
@@ -1463,7 +1465,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
 
     fn create_procedural(&self, input: CreateProceduralInput) -> Result<serde_json::Value> {
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let id = uuid::Uuid::new_v4().to_string();
 
         let memory = ProceduralMemory {
@@ -1519,7 +1521,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
             repo,
             &input.project_id,
             input.apply,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
         )?;
         Ok(serde_json::json!({
             "applied": input.apply,
@@ -1555,7 +1557,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
         match repo.confirm_suggestion(
             &input.id,
             &input.project_id,
-            chrono::Utc::now().timestamp(),
+            jiff::Timestamp::now().as_second(),
         )? {
             Some(proc_id) => {
                 // Semantic parity with the CLI confirm path (cli/commands.rs):
@@ -1589,8 +1591,11 @@ impl MemoryToolProvider for DefaultMemoryProvider {
 
     fn reject_suggestion(&self, input: SuggestionIdInput) -> Result<serde_json::Value> {
         let repo = self.lock_repo();
-        let rejected =
-            repo.reject_suggestion(&input.id, &input.project_id, chrono::Utc::now().timestamp())?;
+        let rejected = repo.reject_suggestion(
+            &input.id,
+            &input.project_id,
+            jiff::Timestamp::now().as_second(),
+        )?;
         if !rejected {
             anyhow::bail!(
                 "no pending suggestion '{}' in project '{}'",
@@ -1700,7 +1705,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
     fn forget_memory(&self, input: ForgetMemoryInput) -> Result<serde_json::Value> {
         let kind = MemoryKind::from_type_str(&input.memory_type)?;
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let archived = repo.archive(kind, &input.id, &input.project_id, now)?;
         #[cfg(feature = "semantic")]
         if archived {
@@ -1732,7 +1737,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
     fn update_memory(&self, input: UpdateMemoryInput) -> Result<serde_json::Value> {
         let kind = MemoryKind::from_type_str(&input.memory_type)?;
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
 
         // A patch with no fields is a caller bug — most often a strict MCP
         // client stripping keys the inputSchema did not declare (the old
@@ -1858,7 +1863,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
             other => anyhow::bail!("feedback must be 'useful' or 'irrelevant', got {other:?}"),
         };
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
 
         // Feedback cooldown (24h, one judgment per memory per day). Keyed on
         // the memory_feedback table, NOT adoptions: get_memory writes an
@@ -1952,7 +1957,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
     fn forget_batch(&self, input: ForgetBatchInput) -> Result<serde_json::Value> {
         let kinds = resolve_kinds(&input.memory_type)?;
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let mut matched: Vec<serde_json::Value> = Vec::new();
 
         for kind in kinds {
@@ -1995,7 +2000,7 @@ impl MemoryToolProvider for DefaultMemoryProvider {
     fn consolidate_memories(&self, input: ConsolidateInput) -> Result<serde_json::Value> {
         let kinds = resolve_kinds(&input.memory_type)?;
         let repo = self.lock_repo();
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let engine = ConsolidationEngine::new();
         let plans = engine.consolidate(
             repo,

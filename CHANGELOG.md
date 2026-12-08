@@ -5,6 +5,11 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.14.1] - 2026-12-08
+
+### Changed
+- **chrono → jiff 1.1 migration** — closes the RUSTSEC-2026-0543 (chrono unmaintained) ignore, the last self-owned unmaintained entry in deny.toml. 38 call sites moved from `Utc::now().timestamp()` to `Timestamp::now().as_second()` (epoch-second semantics unchanged; backup filename stamps deliberately stay on `Timestamp::now()`, not `Zoned::now()`, so no local-timezone variable enters names); the three formatting sites adapted to jiff's `Result`-returning `from_second` with the bare-number fallback kept identical, plus two new boundary tests (epoch 0 → "1970-01-01"; out-of-range → bare number). `created_at` remains an i64 epoch second everywhere — storage schema, MCP responses, and all external output byte-for-byte unchanged. Golden-set real-model baseline re-run: **MRR 0.9192, digit-for-digit identical** to the v0.14.0 record. The deny.toml ignore is removed with its re-check condition documented in place (re-add if chrono is ever re-introduced); the design doc's dependency list updated.
+
 ## [0.14.0] - 2026-12-07
 
 > **Dependency milestone: rusqlite 0.41 / bundled SQLite 3.54.1 / MSRV 1.89** — closes the RUSTSEC-2026-0459 ignore that v0.13.1 queued as a separate batch.

@@ -808,7 +808,7 @@ pub fn run_eval(provider: &DefaultMemoryProvider) -> Result<EvalReport> {
         // seed_corpus); harness seeding and this `now` are milliseconds
         // apart, and cutoffs sit between whole-day ages, so the comparison
         // is deterministic.
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let before = case.before_days.map(|d| now - d * 86_400);
         let tags: Vec<String> = case.tags.iter().map(|t| t.to_string()).collect();
         let results = provider.search_core(
@@ -882,7 +882,7 @@ pub fn run_eval(provider: &DefaultMemoryProvider) -> Result<EvalReport> {
 pub fn harness(config: crate::config::Config) -> Result<DefaultMemoryProvider> {
     let repo = MemoryRepository::new_in_memory()?;
     repo.initialize_schema()?;
-    seed_corpus(&repo, chrono::Utc::now().timestamp())?;
+    seed_corpus(&repo, jiff::Timestamp::now().as_second())?;
     Ok(DefaultMemoryProvider::new(repo, config))
 }
 
@@ -1112,7 +1112,7 @@ mod tests {
             if !case.id.starts_with("filter-") {
                 continue;
             }
-            let now = chrono::Utc::now().timestamp();
+            let now = jiff::Timestamp::now().as_second();
             let before = case.before_days.map(|d| now - d * 86_400);
             let tags: Vec<String> = case.tags.iter().map(|t| t.to_string()).collect();
             let results = provider
@@ -1735,7 +1735,7 @@ mod tests {
             "tags filter must apply to vector-only hits"
         );
         // e-query-log was seeded 2 days ago; a 3-day cutoff excludes it.
-        let now = chrono::Utc::now().timestamp();
+        let now = jiff::Timestamp::now().as_second();
         let by_time = provider
             .search_core(
                 ZERO_HIT_QUERY,
