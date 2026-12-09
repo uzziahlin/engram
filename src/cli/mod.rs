@@ -22,6 +22,7 @@ Commands:\n\
   queries           Show popular search queries (retrieval feedback)\n\
   brief             Assemble a session-start brief (decisions, failures, procedures)\n\
   eval              Score retrieval quality on a golden corpus (in-memory; MRR/NDCG)\n\
+  bench             Benchmark retrieval latency + consolidation dry-run on a synthetic scale corpus in an isolated temp DB (`bench [rows]`, default 1120; run a --release build or timings are not representative)\n\
   tune              Propose importance updates from adoption feedback (dry-run; --apply)\n\
   forget            Archive (soft-delete) a memory by id\n\
   restore           Un-archive a memory by id\n\
@@ -70,6 +71,7 @@ pub fn run(args: &[String]) -> Result<()> {
         "search" => commands::search(cmd_args),
         "get" => commands::get(cmd_args),
         "eval" => commands::eval(cmd_args),
+        "bench" => commands::bench(cmd_args),
         "create-episodic" => commands::create_episodic(cmd_args),
         "create-decision" => commands::create_decision(cmd_args),
         "create-failure" => commands::create_failure(cmd_args),
@@ -148,6 +150,14 @@ mod tests {
     #[test]
     fn usage_lists_reindex() {
         assert!(USAGE.contains("reindex"));
+    }
+
+    #[test]
+    fn usage_lists_bench_with_release_caveat() {
+        assert!(USAGE.contains("bench"));
+        // The release-build caveat is part of the contract (timings from a
+        // debug build are not representative).
+        assert!(USAGE.contains("--release"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use crate::storage::MemoryRepository;
 use anyhow::{Context, Result};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Agent-facing guide template, embedded so the single-file binary needs no
 /// runtime assets. `{{PROJECT_ID}}` is the only placeholder.
@@ -150,7 +151,19 @@ fn import_into_claude_md(dir: &Path) -> Result<ImportOutcome> {
 
 // ─── Commands ─────────────────────────────────────────────────────
 
-pub fn init(_args: &[String]) -> Result<()> {
+pub fn init(args: &[String]) -> Result<()> {
+    // Fail loud on unknown arguments, same principle as the broken-config
+    // warning below: silently ignoring flags would build the DB at the
+    // configured/default path while the user believes their flag (e.g.
+    // `--data-dir`) took effect.
+    if !args.is_empty() {
+        anyhow::bail!(
+            "init does not accept flags or arguments (got: {})\n\
+             init initializes the database at the path configured in \
+             ~/.engram/config.toml ([storage].database_path)",
+            args.join(" ")
+        );
+    }
     // A broken config.toml must be loud, not silently replaced by defaults —
     // otherwise `init` builds the DB at the default path while the user's
     // configured path (and the MCP server) point elsewhere.
@@ -161,12 +174,18 @@ pub fn init(_args: &[String]) -> Result<()> {
             Config::default()
         }
     };
+    init_impl(&config)
+}
 
+/// DB-creating core of `init`, split out so tests can exercise the
+/// no-argument path against an explicit config without touching the real
+/// HOME (and so the argument check above stays trivially testable).
+fn init_impl(config: &Config) -> Result<()> {
     if let Some(parent) = config.storage.database_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let repo = open_repo(&config)?;
+    let repo = open_repo(config)?;
     repo.initialize_schema()?;
 
     println!(
@@ -1784,6 +1803,272 @@ fn report_summary(report: &crate::retrieval::eval::EvalReport) -> serde_json::Va
             "ndcg": (c.ndcg * 1000.0).round() / 1000.0,
         })).collect::<Vec<_>>(),
     })
+}
+
+// ─── bench ──────────────────────────────────────────────────────────────────
+
+/// One timed retrieval query: median/min/max over the timed runs.
+#[derive(Debug)]
+struct BenchQueryTiming {
+    query: &'static str,
+    scope: &'static str,
+    median: Duration,
+    min: Duration,
+    max: Duration,
+}
+
+/// One timed consolidation plan (dry-run) for a single memory kind.
+#[derive(Debug)]
+struct BenchKindTiming {
+    kind: &'static str,
+    groups: usize,
+    archived: usize,
+    elapsed: Duration,
+}
+
+/// Result of a `engram bench` run. Text-table output only — JSON export is
+/// a later slice.
+#[derive(Debug)]
+struct BenchReport {
+    rows: usize,
+    seed: Duration,
+    queries: Vec<BenchQueryTiming>,
+    kinds: Vec<BenchKindTiming>,
+    /// Top-1 id of the discriminative needle query (informational sanity
+    /// signal that the corpus still discriminates; not asserted).
+    needle_top_hit: Option<String>,
+}
+
+/// Representative queries for the latency table, as
+/// (query, project scope, is_needle): one topical single word over the whole
+/// corpus, the discriminative multi-keyword needle query in its owning
+/// project, and a long natural-language query against another project.
+const BENCH_QUERIES: &[(&str, &str, bool)] = &[
+    ("storage", "*", false),
+    ("zephyr storage", "scale-a", true),
+    (
+        "worked on storage internals with marker0008 and plumbing context padding sentence 8",
+        "scale-b",
+        false,
+    ),
+];
+
+/// Timed runs per query (plus one untimed warmup) — median-of-N.
+const BENCH_RUNS: usize = 5;
+
+/// `engram bench [rows]` — benchmark retrieval latency and consolidation
+/// planning against a synthetic scale corpus seeded into a throwaway temp
+/// database (never the user's DB; the temp directory is removed on exit).
+///
+/// Timing semantics: numbers are representative only from a `--release`
+/// build — a debug build inflates per-query overhead (the command warns on
+/// stderr when it detects one). Each query runs one untimed warmup then
+/// [`BENCH_RUNS`] timed runs; the table reports median/min/max. No pass/fail
+/// thresholds are asserted — this is a baseline-measurement tool.
+pub fn bench(args: &[String]) -> Result<()> {
+    let rows = parse_bench_scale(args)?;
+
+    let tmp = std::env::temp_dir().join(format!("engram-bench-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp)
+        .with_context(|| format!("failed to create bench temp dir {}", tmp.display()))?;
+    let db_path = tmp.join("memory.db");
+
+    let result = (|| -> Result<BenchReport> {
+        let repo = MemoryRepository::new(&db_path)?;
+        repo.initialize_schema()?;
+        run_bench(repo, rows)
+    })();
+    // Best-effort cleanup: a leaked temp dir on error is not worth masking
+    // the original failure.
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    let report = result?;
+    print_bench_report(&report, rows);
+    Ok(())
+}
+
+/// Parse `engram bench [rows]` — an optional positional row count. Flags are
+/// rejected (fail-loud), matching the `init` policy.
+fn parse_bench_scale(args: &[String]) -> Result<usize> {
+    match args {
+        [] => Ok(crate::retrieval::eval::SCALE_CORPUS_ROWS),
+        [one] => {
+            if one.starts_with('-') {
+                anyhow::bail!("bench takes no flags; expected a row count, got '{one}'");
+            }
+            let n: usize = one.parse().map_err(|_| {
+                anyhow::anyhow!("bench: invalid scale '{one}' — expected a row count (e.g. 10000)")
+            })?;
+            if n < 4 {
+                anyhow::bail!("bench: scale must be at least 4 rows (4 kinds per group), got {n}");
+            }
+            Ok(n)
+        }
+        _ => anyhow::bail!(
+            "bench accepts at most one positional argument [rows]; got: {}",
+            args.join(" ")
+        ),
+    }
+}
+
+/// Seed the corpus into `repo`, time a consolidation dry-run per kind, then
+/// time the full search pipeline per representative query. Consumes `repo`:
+/// consolidation borrows it first, then the provider takes ownership (the
+/// same construction the `search` command uses).
+fn run_bench(repo: MemoryRepository, rows: usize) -> Result<BenchReport> {
+    // 1. Seed (timed — corpus build time is itself useful baseline context).
+    let seed_start = Instant::now();
+    let seeded_rows = crate::retrieval::eval::seed_scale_corpus(&repo, rows);
+    let seed = seed_start.elapsed();
+
+    // 2. Consolidation dry-run per kind (plan_for_kind does NOT mutate).
+    let engine = crate::consolidation::ConsolidationEngine::new();
+    let mut kinds = Vec::new();
+    for kind in crate::storage::MemoryKind::all() {
+        let start = Instant::now();
+        let plan = engine.plan_for_kind(
+            &repo,
+            "scale-a",
+            kind,
+            false,
+            crate::consolidation::engine::DEFAULT_JACCARD_THRESHOLD,
+        )?;
+        let elapsed = start.elapsed();
+        kinds.push(BenchKindTiming {
+            kind: kind.as_str(),
+            groups: plan.groups.len(),
+            archived: plan.archived,
+            elapsed,
+        });
+    }
+
+    // 3. Retrieval latency: the full search_core pipeline on the default
+    //    (BM25-only) feature set.
+    let limit = crate::config::Config::default().retrieval.default_limit;
+    let provider =
+        crate::mcp::server::DefaultMemoryProvider::new(repo, crate::config::Config::default());
+    let mut queries = Vec::new();
+    let mut needle_top_hit = None;
+    for &(query, scope, is_needle) in BENCH_QUERIES {
+        // One untimed warmup (page cache + FTS query planning).
+        provider.search_core(query, scope, None, &[], None, limit)?;
+        let mut samples = Vec::with_capacity(BENCH_RUNS);
+        let mut last_results = Vec::new();
+        for _ in 0..BENCH_RUNS {
+            let start = Instant::now();
+            last_results = provider.search_core(query, scope, None, &[], None, limit)?;
+            samples.push(start.elapsed());
+        }
+        samples.sort();
+        if is_needle {
+            needle_top_hit = last_results.first().map(|r| r.id.clone());
+        }
+        queries.push(BenchQueryTiming {
+            query,
+            scope,
+            median: samples[samples.len() / 2],
+            min: samples[0],
+            max: samples[samples.len() - 1],
+        });
+    }
+
+    Ok(BenchReport {
+        rows: seeded_rows,
+        seed,
+        queries,
+        kinds,
+        needle_top_hit,
+    })
+}
+
+/// Format a duration for the bench tables: milliseconds below 1 s, seconds
+/// above (large-corpus consolidation scans would overflow an ms-only column).
+fn fmt_dur(d: Duration) -> String {
+    let ms = d.as_secs_f64() * 1000.0;
+    if ms < 1000.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{:.2} s", ms / 1000.0)
+    }
+}
+
+fn print_bench_report(report: &BenchReport, requested_rows: usize) {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let tier = if requested_rows == crate::retrieval::eval::SCALE_CORPUS_ROWS {
+        "default"
+    } else {
+        "scaled"
+    };
+    let groups = report.rows / 4;
+
+    println!(
+        "engram bench — synthetic scale corpus: {} rows ({} groups × 4 kinds, {tier} tier)",
+        report.rows, groups
+    );
+    println!(
+        "build profile: {profile} | timing: 1 warmup + median of {BENCH_RUNS} runs | features: BM25-only{}",
+        if cfg!(feature = "semantic") {
+            " (semantic fusion ON)"
+        } else {
+            ""
+        }
+    );
+    if cfg!(debug_assertions) {
+        eprintln!("warning: debug build — timings are NOT representative; rebuild with --release");
+    }
+    println!(
+        "seed: {} rows in {} ({:.0} rows/s)",
+        report.rows,
+        fmt_dur(report.seed),
+        report.rows as f64 / report.seed.as_secs_f64()
+    );
+
+    println!();
+    println!("Retrieval latency (search_core full pipeline):");
+    println!(
+        "  {:<72.72} {:<8} {:>12} {:>12} {:>12}",
+        "QUERY", "SCOPE", "MEDIAN", "MIN", "MAX"
+    );
+    for q in &report.queries {
+        println!(
+            "  {:<72.72} {:<8} {:>12} {:>12} {:>12}",
+            q.query,
+            q.scope,
+            fmt_dur(q.median),
+            fmt_dur(q.min),
+            fmt_dur(q.max)
+        );
+    }
+    if let Some(hit) = &report.needle_top_hit {
+        println!(
+            "  needle sanity (informational): discriminative query top-1 = {hit} (expected {})",
+            crate::retrieval::eval::SCALE_NEEDLE
+        );
+    }
+
+    println!();
+    println!(
+        "Consolidation dry-run (plan_for_kind per kind, project scale-a, near-dup off, \
+         Jaccard {:.2}):",
+        crate::consolidation::engine::DEFAULT_JACCARD_THRESHOLD
+    );
+    println!(
+        "  {:<12} {:>8} {:>15} {:>12}",
+        "KIND", "GROUPS", "WOULD-ARCHIVE", "TIME"
+    );
+    for k in &report.kinds {
+        println!(
+            "  {:<12} {:>8} {:>15} {:>12}",
+            k.kind,
+            k.groups,
+            k.archived,
+            fmt_dur(k.elapsed)
+        );
+    }
 }
 
 /// `engram tune --project <id> [--days N] [--apply]` — close the adoption
@@ -3586,6 +3871,72 @@ not json at all
         let args = vec!["--session".to_string(), "s-1".to_string()];
         assert_eq!(optional_str(&args, "session"), Some("s-1".to_string()));
         assert_eq!(optional_str(&args, "missing"), None);
+    }
+
+    #[test]
+    fn bench_scale_parses_positional_rows() {
+        // No argument → the eval scale-suite corpus size.
+        assert_eq!(
+            parse_bench_scale(&[]).unwrap(),
+            crate::retrieval::eval::SCALE_CORPUS_ROWS
+        );
+        assert_eq!(parse_bench_scale(&["10000".to_string()]).unwrap(), 10000);
+        // Flags and junk are rejected fail-loud (no silent fallback).
+        assert!(parse_bench_scale(&["--near".to_string()]).is_err());
+        assert!(parse_bench_scale(&["abc".to_string()]).is_err());
+        assert!(parse_bench_scale(&["0".to_string()]).is_err());
+        assert!(parse_bench_scale(&["1120".to_string(), "extra".to_string()]).is_err());
+    }
+
+    #[test]
+    fn bench_run_smoke_on_small_corpus() {
+        // Structure-only assertions — no timing thresholds (flaky-proof);
+        // the numbers themselves are baseline material, not a contract.
+        let repo = MemoryRepository::new_in_memory().unwrap();
+        repo.initialize_schema().unwrap();
+        let report = run_bench(repo, 40).unwrap();
+        assert_eq!(report.rows, 40);
+        assert_eq!(report.queries.len(), BENCH_QUERIES.len());
+        assert_eq!(report.kinds.len(), crate::storage::MemoryKind::all().len());
+        for q in &report.queries {
+            assert!(q.median > Duration::ZERO, "median must be recorded: {q:?}");
+        }
+        for k in &report.kinds {
+            assert!(
+                k.elapsed > Duration::ZERO,
+                "kind timing must be recorded: {k:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn init_rejects_flags_and_arguments() {
+        // `engram init --data-dir ...` used to be silently ignored (DB built
+        // at the configured path anyway) — it must fail loud instead.
+        let err = init(&["--data-dir".to_string(), "/tmp/x".to_string()]).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("--data-dir"),
+            "error must name the argument: {msg}"
+        );
+        assert!(
+            msg.contains("init does not accept"),
+            "unexpected message: {msg}"
+        );
+        // A bare unknown flag fails the same way.
+        let err = init(&["--now".to_string()]).unwrap_err();
+        assert!(format!("{err:#}").contains("--now"));
+    }
+
+    #[test]
+    fn init_impl_creates_db_at_configured_path() {
+        // The no-argument path, driven against an explicit temp-dir config —
+        // never the real HOME.
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        config.storage.database_path = dir.path().join("nested").join("memory.db");
+        init_impl(&config).unwrap();
+        assert!(config.storage.database_path.exists());
     }
 
     #[test]

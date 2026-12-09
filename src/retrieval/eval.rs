@@ -886,6 +886,145 @@ pub fn harness(config: crate::config::Config) -> Result<DefaultMemoryProvider> {
     Ok(DefaultMemoryProvider::new(repo, config))
 }
 
+// ─── Scale corpus (shared: scale/saturation tests + `engram bench`) ──────
+
+/// Row count of the standard scale corpus (280 groups × 4 kinds) — the size
+/// the scale/saturation tests pin behavior at, and the default scale for
+/// `engram bench`.
+pub(crate) const SCALE_CORPUS_ROWS: usize = 1120;
+
+/// The needle id seeded by [`seed_scale_corpus`] (the corpus's only
+/// "zephyr" row, living in project scale-a).
+pub(crate) const SCALE_NEEDLE: &str = "zephyr-migration-decision";
+
+/// Seed a deterministic synthetic scale corpus into `repo`: 4 kinds × 3
+/// projects, `rows` rows total (rounded up to the next multiple of 4 — each
+/// group writes one episodic, decision, failure and procedural row). Every
+/// row combines a rotating topic word (shared across many rows) with
+/// row-unique discriminative text: the common word lands in ~1/3 of all
+/// rows; `zephyr` in exactly one ([`SCALE_NEEDLE`], group 0, project
+/// scale-a). Returns the number of rows written.
+pub(crate) fn seed_scale_corpus(repo: &MemoryRepository, rows: usize) -> usize {
+    const TOPICS: [&str; 8] = [
+        "storage",
+        "transport",
+        "auth",
+        "build",
+        "release",
+        "search",
+        "config",
+        "logging",
+    ];
+    const PROJECTS: [&str; 3] = ["scale-a", "scale-b", "scale-c"];
+    // ~33% of rows carry this word — common, but far under the 50% IDF
+    // clamp even before per-kind isolation stopped mattering.
+    const SCALE_COMMON_WORD: &str = "boilerplate";
+    let needle = "zephyr-migration-decision";
+    let groups = rows.div_ceil(4);
+    let mut rows = 0usize;
+    let mut needle_written = false;
+
+    for i in 0..groups {
+        let topic = TOPICS[i % TOPICS.len()];
+        let project = PROJECTS[i % 7 % 3]; // ~57%/29%/14% split
+        let common = if i % 3 == 0 {
+            SCALE_COMMON_WORD
+        } else {
+            "plumbing"
+        };
+        let disc = format!("marker{i:04}");
+        // Length variation: rows with different body lengths score
+        // differently for the same term (bm25 length normalization) —
+        // without it the formulaic corpus produces exact score ties and
+        // no discrimination to assert on.
+        let filler = format!("context padding sentence {i} ",).repeat(i % 9);
+
+        let ep = EpisodicMemory {
+            id: format!("sc-ep-{i:04}"),
+            project_id: project.into(),
+            session_id: format!("s{i}"),
+            summary: format!("{topic} session {disc}"),
+            content: format!("worked on {topic} internals with {disc} and {common} {filler}"),
+            files_touched: vec![format!("src/{topic}_{i}.rs")],
+            related_commits: vec![],
+            importance: 0.5,
+            tags: vec![topic.into()],
+            created_at: 1_000_000 + i as i64,
+            updated_at: 1_000_000 + i as i64,
+        };
+        let _ = repo.create_episodic(&ep);
+        rows += 1;
+
+        let dec = DecisionMemory {
+            id: format!("sc-de-{i:04}"),
+            project_id: project.into(),
+            title: format!("{topic} architecture {disc}"),
+            context: format!("{topic} subsystem context {common} {filler}"),
+            rationale: format!("{disc} rationale for {topic} design {filler}"),
+            tradeoffs: format!("{topic} tradeoffs {common}"),
+            related_files: vec![],
+            tags: vec![topic.into()],
+            importance: 0.5,
+            superseded_by: None,
+            created_at: 1_000_000 + i as i64,
+            updated_at: 1_000_000 + i as i64,
+        };
+        let _ = repo.create_decision(&if dec.id == "sc-de-0000" {
+            // The needle: the ONE row mentioning zephyr. i==0 → project
+            // scale-a, topic "storage".
+            DecisionMemory {
+                id: needle.into(),
+                title: "zephyr storage migration".into(),
+                context: format!("migrating storage to zephyr {common}"),
+                rationale: format!("zephyr handles {topic} load {disc}"),
+                tradeoffs: "zephyr is new".into(),
+                ..dec
+            }
+        } else {
+            dec
+        });
+        rows += 1;
+        if i == 0 {
+            needle_written = true;
+        }
+
+        let fai = FailureMemory {
+            id: format!("sc-fa-{i:04}"),
+            project_id: project.into(),
+            incident: format!("{topic} outage {disc}"),
+            root_cause: format!("{topic} race in {disc} path {common} {filler}"),
+            fix: format!("serialize {disc} access"),
+            prevention: "add regression test".into(),
+            severity: 3,
+            tags: vec![topic.into()],
+            created_at: 1_000_000 + i as i64,
+            updated_at: 1_000_000 + i as i64,
+        };
+        let _ = repo.create_failure(&fai);
+        rows += 1;
+
+        let pro = ProceduralMemory {
+            id: format!("sc-pr-{i:04}"),
+            project_id: project.into(),
+            workflow_name: format!("{topic} workflow {disc}"),
+            steps: vec![
+                format!("run {topic} checks for {disc}"),
+                format!("verify {common}"),
+                format!("record {filler}"),
+            ],
+            related_tools: vec!["cargo".into()],
+            tags: vec![topic.into()],
+            importance: 0.5,
+            created_at: 1_000_000 + i as i64,
+            updated_at: 1_000_000 + i as i64,
+        };
+        let _ = repo.create_procedural(&pro);
+        rows += 1;
+    }
+    assert!(needle_written);
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1219,141 +1358,13 @@ mod tests {
     // (b) a common word in ≥50% of a SMALL kind's rows scored ~0 for that
     // kind because IDF was computed per kind. The unified table computes IDF
     // over the whole corpus; relevance is a per-query monotone normalization
-    // with no fixed-scale constant.
-
-    /// Seed a deterministic synthetic corpus: 4 kinds × 3 projects, ≥1000
-    /// rows, every row combining a rotating topic word (shared across many
-    /// rows) with row-unique discriminative text. `SCALE_COMMON_WORD` lands
-    /// in ~1/3 of all rows; `zephyr` in exactly one (the discriminative
-    /// needle). Returns (rows written, needle id, needle project).
-    /// The needle id seeded by [`seed_scale_corpus`] (the corpus's only
-    /// "zephyr" row, living in project scale-a).
-    const SCALE_NEEDLE: &str = "zephyr-migration-decision";
-
-    fn seed_scale_corpus(repo: &MemoryRepository) -> usize {
-        const TOPICS: [&str; 8] = [
-            "storage",
-            "transport",
-            "auth",
-            "build",
-            "release",
-            "search",
-            "config",
-            "logging",
-        ];
-        const PROJECTS: [&str; 3] = ["scale-a", "scale-b", "scale-c"];
-        // ~33% of rows carry this word — common, but far under the 50% IDF
-        // clamp even before per-kind isolation stopped mattering.
-        const SCALE_COMMON_WORD: &str = "boilerplate";
-        let needle = "zephyr-migration-decision";
-        let mut rows = 0usize;
-        let mut needle_written = false;
-
-        for i in 0..280 {
-            let topic = TOPICS[i % TOPICS.len()];
-            let project = PROJECTS[i % 7 % 3]; // ~57%/29%/14% split
-            let common = if i % 3 == 0 {
-                SCALE_COMMON_WORD
-            } else {
-                "plumbing"
-            };
-            let disc = format!("marker{i:04}");
-            // Length variation: rows with different body lengths score
-            // differently for the same term (bm25 length normalization) —
-            // without it the formulaic corpus produces exact score ties and
-            // no discrimination to assert on.
-            let filler = format!("context padding sentence {i} ",).repeat(i % 9);
-
-            let ep = EpisodicMemory {
-                id: format!("sc-ep-{i:04}"),
-                project_id: project.into(),
-                session_id: format!("s{i}"),
-                summary: format!("{topic} session {disc}"),
-                content: format!("worked on {topic} internals with {disc} and {common} {filler}"),
-                files_touched: vec![format!("src/{topic}_{i}.rs")],
-                related_commits: vec![],
-                importance: 0.5,
-                tags: vec![topic.into()],
-                created_at: 1_000_000 + i as i64,
-                updated_at: 1_000_000 + i as i64,
-            };
-            let _ = repo.create_episodic(&ep);
-            rows += 1;
-
-            let dec = DecisionMemory {
-                id: format!("sc-de-{i:04}"),
-                project_id: project.into(),
-                title: format!("{topic} architecture {disc}"),
-                context: format!("{topic} subsystem context {common} {filler}"),
-                rationale: format!("{disc} rationale for {topic} design {filler}"),
-                tradeoffs: format!("{topic} tradeoffs {common}"),
-                related_files: vec![],
-                tags: vec![topic.into()],
-                importance: 0.5,
-                superseded_by: None,
-                created_at: 1_000_000 + i as i64,
-                updated_at: 1_000_000 + i as i64,
-            };
-            let _ = repo.create_decision(&if dec.id == "sc-de-0000" {
-                // The needle: the ONE row mentioning zephyr. i==0 → project
-                // scale-a, topic "storage".
-                DecisionMemory {
-                    id: needle.into(),
-                    title: "zephyr storage migration".into(),
-                    context: format!("migrating storage to zephyr {common}"),
-                    rationale: format!("zephyr handles {topic} load {disc}"),
-                    tradeoffs: "zephyr is new".into(),
-                    ..dec
-                }
-            } else {
-                dec
-            });
-            rows += 1;
-            if i == 0 {
-                needle_written = true;
-            }
-
-            let fai = FailureMemory {
-                id: format!("sc-fa-{i:04}"),
-                project_id: project.into(),
-                incident: format!("{topic} outage {disc}"),
-                root_cause: format!("{topic} race in {disc} path {common} {filler}"),
-                fix: format!("serialize {disc} access"),
-                prevention: "add regression test".into(),
-                severity: 3,
-                tags: vec![topic.into()],
-                created_at: 1_000_000 + i as i64,
-                updated_at: 1_000_000 + i as i64,
-            };
-            let _ = repo.create_failure(&fai);
-            rows += 1;
-
-            let pro = ProceduralMemory {
-                id: format!("sc-pr-{i:04}"),
-                project_id: project.into(),
-                workflow_name: format!("{topic} workflow {disc}"),
-                steps: vec![
-                    format!("run {topic} checks for {disc}"),
-                    format!("verify {common}"),
-                    format!("record {filler}"),
-                ],
-                related_tools: vec!["cargo".into()],
-                tags: vec![topic.into()],
-                importance: 0.5,
-                created_at: 1_000_000 + i as i64,
-                updated_at: 1_000_000 + i as i64,
-            };
-            let _ = repo.create_procedural(&pro);
-            rows += 1;
-        }
-        assert!(needle_written);
-        rows
-    }
+    // with no fixed-scale constant. The corpus itself is the module-level
+    // [`seed_scale_corpus`], shared with `engram bench`.
 
     fn scale_repo() -> MemoryRepository {
         let repo = MemoryRepository::new_in_memory().unwrap();
         repo.initialize_schema().unwrap();
-        seed_scale_corpus(&repo);
+        seed_scale_corpus(&repo, SCALE_CORPUS_ROWS);
         repo
     }
 

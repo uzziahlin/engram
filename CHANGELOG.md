@@ -5,6 +5,16 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.15.0] - 2026-12-09
+
+> Performance baseline slice 1: the `engram bench` subcommand (offline, CI-gate-free timing harness) + `init` fail-loud.
+
+### Added
+- **`engram bench [rows]`**: seeds the scale corpus (default 1120 rows, optional amplified tier e.g. `bench 10000`) into an isolated temp DB and prints a median-of-5 timing table (1 untimed warmup, std Instant, no statistical assertions — deliberately flake-proof): retrieval latency of three representative queries through the full BM25 search pipeline, and per-kind consolidation dry-run (`plan_for_kind`) timing — the acceptance meter for roadmap 3.3's "10k rows in seconds" (first baseline: 10 000-row plan totals ≈ 9 ms). Output honestly annotates the build profile (release timings are the representative ones; debug builds warn on stderr). First measured baselines: seed 1120 rows ≈ 86–110 ms; top-3 query medians 0.4–1.8 ms (1120 rows) / 1.0–5.5 ms (10 000 rows); consolidation dry-run ≈ 1 ms / ≈ 9 ms respectively. `seed_scale_corpus` moved to `pub(crate)` with a `rows` parameter, shared by the bench and the existing scale tests (default-tier behavior byte-identical).
+
+### Fixed
+- **`engram init` is now fail-loud on arguments**: previously `init(_args)` silently ignored every flag — `init --data-dir /tmp/x` built the DB at the configured/default path while the user believed the flag took effect (misleading-UX class). Any non-empty argument now errors out naming the received args and the config path; the DB-creating core is split into `init_impl(config)` so tests exercise it against explicit temp configs and never touch the real HOME.
+
 ## [0.14.1] - 2026-12-08
 
 ### Changed
