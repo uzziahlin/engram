@@ -662,6 +662,16 @@ impl DefaultMemoryProvider {
         Ok(results)
     }
 
+    /// Trigger the lazy semantic-model load and report whether the embedder
+    /// is active afterwards. Bench-only seam: model-load latency must be
+    /// timed as its own column — `is_active()` lazily loads on first touch,
+    /// so without an explicit warm-up the load would pollute the first fused
+    /// warmup (and the reindex timing, which resolves the embedder first).
+    #[cfg(feature = "semantic")]
+    pub fn warm(&self) -> bool {
+        self.embedding.is_active()
+    }
+
     /// Backfill embeddings for active memories (semantic feature).
     /// Forwards to the embedded `EmbeddingService`; see its `reindex` for
     /// the full `project`/`force`/`dry_run` semantics.

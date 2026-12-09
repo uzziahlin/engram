@@ -1807,7 +1807,11 @@ fn report_summary(report: &crate::retrieval::eval::EvalReport) -> serde_json::Va
 
 // ─── bench ──────────────────────────────────────────────────────────────────
 
-/// One timed retrieval query: median/min/max over the timed runs.
+/// One timed retrieval query: median/min/max over the timed runs. The
+/// `median`/`min`/`max` triple is always the BM25-only baseline (on semantic
+/// builds it is measured BEFORE the model warm-up, while `is_active()` is
+/// still false and `search_core` runs pure-BM25); `fused_median` carries the
+/// same query re-timed through the fused pipeline.
 #[derive(Debug)]
 struct BenchQueryTiming {
     query: &'static str,
@@ -1815,6 +1819,14 @@ struct BenchQueryTiming {
     median: Duration,
     min: Duration,
     max: Duration,
+    /// Fused-pipeline median for the same query (None = model not active /
+    /// dimension skipped).
+    #[cfg(feature = "semantic")]
+    fused_median: Option<Duration>,
+    /// Hit count of the last fused run (informational; the small-corpus
+    /// smoke test asserts the queries are non-empty).
+    #[cfg(feature = "semantic")]
+    fused_hits: Option<usize>,
 }
 
 /// One timed consolidation plan (dry-run) for a single memory kind.
@@ -1826,8 +1838,35 @@ struct BenchKindTiming {
     elapsed: Duration,
 }
 
-/// Result of a `engram bench` run. Text-table output only — JSON export is
-/// a later slice.
+/// Timed reindex of the seeded corpus (semantic builds only).
+#[cfg(feature = "semantic")]
+#[derive(Debug)]
+struct BenchReindexTiming {
+    /// Active rows scanned (`ReindexReport::total`).
+    rows: usize,
+    embedded: usize,
+    elapsed: Duration,
+}
+
+/// Semantic-dimension timings (semantic builds only): the model-load latency
+/// is measured SEPARATELY — `is_active()` lazily loads on first touch, so
+/// without an explicit warm-up the load would pollute the first fused warmup
+/// and the reindex timing (which resolves the embedder first).
+#[cfg(feature = "semantic")]
+#[derive(Debug)]
+struct BenchSemanticTiming {
+    /// Wall time of the warm-up call that triggered the lazy model load.
+    model_load: Duration,
+    /// Whether the model actually loaded (false = load failed; reindex and
+    /// the fused column are skipped, the run degrades to BM25-only).
+    active: bool,
+    /// Reindex throughput over the seeded corpus (None = model not active).
+    reindex: Option<BenchReindexTiming>,
+}
+
+/// Result of a `engram bench` run — rendered as a text table by
+/// `print_bench_report`, or as the `engram-bench-v1` JSON schema by
+/// `bench_report_json` (the `--json` flag).
 #[derive(Debug)]
 struct BenchReport {
     rows: usize,
@@ -1835,8 +1874,13 @@ struct BenchReport {
     queries: Vec<BenchQueryTiming>,
     kinds: Vec<BenchKindTiming>,
     /// Top-1 id of the discriminative needle query (informational sanity
-    /// signal that the corpus still discriminates; not asserted).
+    /// signal that the corpus still discriminates; not asserted). On an
+    /// active semantic build it is taken from the FUSED pipeline's top-1.
     needle_top_hit: Option<String>,
+    /// Semantic-dimension timings (model load, reindex throughput); the
+    /// fused medians live on the individual [`BenchQueryTiming`]s.
+    #[cfg(feature = "semantic")]
+    semantic: BenchSemanticTiming,
 }
 
 /// Representative queries for the latency table, as
@@ -1856,9 +1900,10 @@ const BENCH_QUERIES: &[(&str, &str, bool)] = &[
 /// Timed runs per query (plus one untimed warmup) — median-of-N.
 const BENCH_RUNS: usize = 5;
 
-/// `engram bench [rows]` — benchmark retrieval latency and consolidation
-/// planning against a synthetic scale corpus seeded into a throwaway temp
-/// database (never the user's DB; the temp directory is removed on exit).
+/// `engram bench [rows] [--json]` — benchmark retrieval latency and
+/// consolidation planning against a synthetic scale corpus seeded into a
+/// throwaway temp database (never the user's DB; the temp directory is
+/// removed on exit). `--json` prints the `engram-bench-v1` schema to stdout.
 ///
 /// Timing semantics: numbers are representative only from a `--release`
 /// build — a debug build inflates per-query overhead (the command warns on
@@ -1866,56 +1911,81 @@ const BENCH_RUNS: usize = 5;
 /// [`BENCH_RUNS`] timed runs; the table reports median/min/max. No pass/fail
 /// thresholds are asserted — this is a baseline-measurement tool.
 pub fn bench(args: &[String]) -> Result<()> {
-    let rows = parse_bench_scale(args)?;
+    let bench_args = parse_bench_args(args)?;
+    let rows = bench_args.rows;
 
     let tmp = std::env::temp_dir().join(format!("engram-bench-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&tmp)
         .with_context(|| format!("failed to create bench temp dir {}", tmp.display()))?;
     let db_path = tmp.join("memory.db");
 
-    let result = (|| -> Result<BenchReport> {
-        let repo = MemoryRepository::new(&db_path)?;
-        repo.initialize_schema()?;
-        run_bench(repo, rows)
-    })();
+    let result = run_bench(&db_path, rows);
     // Best-effort cleanup: a leaked temp dir on error is not worth masking
     // the original failure.
     let _ = std::fs::remove_dir_all(&tmp);
 
     let report = result?;
-    print_bench_report(&report, rows);
+    if bench_args.json {
+        print_json(&bench_report_json(&report, rows));
+    } else {
+        print_bench_report(&report, rows);
+    }
     Ok(())
 }
 
-/// Parse `engram bench [rows]` — an optional positional row count. Flags are
-/// rejected (fail-loud), matching the `init` policy.
-fn parse_bench_scale(args: &[String]) -> Result<usize> {
-    match args {
-        [] => Ok(crate::retrieval::eval::SCALE_CORPUS_ROWS),
-        [one] => {
-            if one.starts_with('-') {
-                anyhow::bail!("bench takes no flags; expected a row count, got '{one}'");
-            }
-            let n: usize = one.parse().map_err(|_| {
-                anyhow::anyhow!("bench: invalid scale '{one}' — expected a row count (e.g. 10000)")
-            })?;
-            if n < 4 {
-                anyhow::bail!("bench: scale must be at least 4 rows (4 kinds per group), got {n}");
-            }
-            Ok(n)
-        }
-        _ => anyhow::bail!(
-            "bench accepts at most one positional argument [rows]; got: {}",
-            args.join(" ")
-        ),
-    }
+/// Parsed `engram bench` arguments.
+struct BenchArgs {
+    rows: usize,
+    json: bool,
 }
 
-/// Seed the corpus into `repo`, time a consolidation dry-run per kind, then
-/// time the full search pipeline per representative query. Consumes `repo`:
-/// consolidation borrows it first, then the provider takes ownership (the
-/// same construction the `search` command uses).
-fn run_bench(repo: MemoryRepository, rows: usize) -> Result<BenchReport> {
+/// Parse `engram bench [rows] [--json]` — an optional positional row count
+/// plus the JSON output switch. Unknown flags are rejected (fail-loud),
+/// matching the `init` policy; there is no `--out` (JSON goes to stdout).
+fn parse_bench_args(args: &[String]) -> Result<BenchArgs> {
+    let mut rows: Option<usize> = None;
+    let mut json = false;
+    for a in args {
+        if a == "--json" {
+            json = true;
+        } else if a.starts_with('-') {
+            anyhow::bail!(
+                "bench takes no flags other than --json; expected a row count, got '{a}'"
+            );
+        } else if rows.is_some() {
+            anyhow::bail!(
+                "bench accepts at most one positional argument [rows]; got: {}",
+                args.join(" ")
+            );
+        } else {
+            rows = Some(a.parse().map_err(|_| {
+                anyhow::anyhow!("bench: invalid scale '{a}' — expected a row count (e.g. 10000)")
+            })?);
+        }
+    }
+    let rows = rows.unwrap_or(crate::retrieval::eval::SCALE_CORPUS_ROWS);
+    if rows < 4 {
+        anyhow::bail!("bench: scale must be at least 4 rows (4 kinds per group), got {rows}");
+    }
+    Ok(BenchArgs { rows, json })
+}
+
+/// Open the bench DB at `db_path`, seed the corpus, time a consolidation
+/// dry-run per kind, then time the full search pipeline per representative
+/// query — the BM25-only baseline first, and on semantic builds the same
+/// queries re-timed through the fused pipeline (plus model-load and
+/// reindex-throughput columns).
+///
+/// Two providers over the same WAL database: the baseline provider keeps
+/// `semantic.enabled` OFF so `search_core`'s `is_active()` branch never runs
+/// (its call itself lazily loads the model — see `server.rs`) and the
+/// baseline stays pure-BM25; the fused provider (semantic builds) is built on
+/// a SECOND pooled connection with semantic programmatically ON (no user
+/// config is read — the temp DB is isolated).
+fn run_bench(db_path: &Path, rows: usize) -> Result<BenchReport> {
+    let repo = MemoryRepository::new(db_path)?;
+    repo.initialize_schema()?;
+
     // 1. Seed (timed — corpus build time is itself useful baseline context).
     let seed_start = Instant::now();
     let seeded_rows = crate::retrieval::eval::seed_scale_corpus(&repo, rows);
@@ -1942,11 +2012,13 @@ fn run_bench(repo: MemoryRepository, rows: usize) -> Result<BenchReport> {
         });
     }
 
-    // 3. Retrieval latency: the full search_core pipeline on the default
-    //    (BM25-only) feature set.
-    let limit = crate::config::Config::default().retrieval.default_limit;
-    let provider =
-        crate::mcp::server::DefaultMemoryProvider::new(repo, crate::config::Config::default());
+    // 3. BM25-only baseline: the default config keeps semantic.enabled off —
+    //    on a semantic build that means `is_active()` is PERMANENTLY false
+    //    for this provider, so search_core never fuses (and never even
+    //    triggers the lazy model load).
+    let config = Config::default();
+    let limit = config.retrieval.default_limit;
+    let provider = crate::mcp::server::DefaultMemoryProvider::new(repo, config);
     let mut queries = Vec::new();
     let mut needle_top_hit = None;
     for &(query, scope, is_needle) in BENCH_QUERIES {
@@ -1969,8 +2041,84 @@ fn run_bench(repo: MemoryRepository, rows: usize) -> Result<BenchReport> {
             median: samples[samples.len() / 2],
             min: samples[0],
             max: samples[samples.len() - 1],
+            #[cfg(feature = "semantic")]
+            fused_median: None,
+            #[cfg(feature = "semantic")]
+            fused_hits: None,
         });
     }
+
+    // 4. Semantic dimension (semantic builds only), on a second connection:
+    //    warm the model — its load latency is timed as its own column and
+    //    must NOT leak into the reindex timing (reindex resolves the embedder
+    //    first) or the fused warmups — then reindex the corpus, then re-time
+    //    the same queries through the now-fused pipeline.
+    #[cfg(feature = "semantic")]
+    let semantic = {
+        let fused_repo = MemoryRepository::new(db_path)?;
+        let fused_provider = crate::mcp::server::DefaultMemoryProvider::new(
+            fused_repo,
+            crate::config::Config {
+                semantic: crate::config::SemanticConfig {
+                    enabled: true,
+                    ..Default::default()
+                },
+                ..Config::default()
+            },
+        );
+
+        let warm_start = Instant::now();
+        let active = fused_provider.warm();
+        let model_load = warm_start.elapsed();
+        if !active {
+            eprintln!(
+                "warning: semantic model not active (load failed) — reindex and fused \
+                 columns are skipped, BM25-only numbers below still stand"
+            );
+        }
+        let reindex = if active {
+            let start = Instant::now();
+            let report = fused_provider.reindex_embeddings(None, false, false)?;
+            let elapsed = start.elapsed();
+            Some(BenchReindexTiming {
+                rows: report.total,
+                embedded: report.embedded,
+                elapsed,
+            })
+        } else {
+            None
+        };
+
+        // Re-time the same queries through the fused pipeline: search_core
+        // auto-fuses once the embedder is active. Each query's warmup absorbs
+        // the (project, model) cached_vectors first build for its scope —
+        // reindex invalidated the vector cache wholesale.
+        for (i, &(query, scope, is_needle)) in BENCH_QUERIES.iter().enumerate() {
+            fused_provider.search_core(query, scope, None, &[], None, limit)?;
+            let mut samples = Vec::with_capacity(BENCH_RUNS);
+            let mut last_results = Vec::new();
+            for _ in 0..BENCH_RUNS {
+                let start = Instant::now();
+                last_results = fused_provider.search_core(query, scope, None, &[], None, limit)?;
+                samples.push(start.elapsed());
+            }
+            samples.sort();
+            if is_needle {
+                // Quality sentinel rides the fused table on semantic builds:
+                // fused top-1 must still be the needle (asserted only by the
+                // #[ignore] smoke test — here informational).
+                needle_top_hit = last_results.first().map(|r| r.id.clone());
+            }
+            queries[i].fused_median = Some(samples[samples.len() / 2]);
+            queries[i].fused_hits = Some(last_results.len());
+        }
+
+        BenchSemanticTiming {
+            model_load,
+            active,
+            reindex,
+        }
+    };
 
     Ok(BenchReport {
         rows: seeded_rows,
@@ -1978,6 +2126,8 @@ fn run_bench(repo: MemoryRepository, rows: usize) -> Result<BenchReport> {
         queries,
         kinds,
         needle_top_hit,
+        #[cfg(feature = "semantic")]
+        semantic,
     })
 }
 
@@ -1990,6 +2140,113 @@ fn fmt_dur(d: Duration) -> String {
     } else {
         format!("{:.2} s", ms / 1000.0)
     }
+}
+
+/// Signed delta between two durations (fused − baseline) in the [`fmt_dur`]
+/// style: positive means the fused pipeline is slower.
+#[cfg(feature = "semantic")]
+fn fmt_delta(baseline: Duration, other: Duration) -> String {
+    let delta_ms = (other.as_secs_f64() - baseline.as_secs_f64()) * 1000.0;
+    let sign = if delta_ms < 0.0 { "-" } else { "+" };
+    let mag = delta_ms.abs();
+    if mag < 1000.0 {
+        format!("{sign}{mag:.1} ms")
+    } else {
+        format!("{sign}{:.2} s", mag / 1000.0)
+    }
+}
+
+/// Milliseconds as f64 — the unit of every timing number in the bench JSON.
+fn ms(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// Serialize a bench report into the `engram-bench-v1` schema (the `--json`
+/// flag). Every timing number is milliseconds f64; `semantic` is `null` on
+/// builds without the feature, and its `reindex`/`fused_median_ms` entries
+/// are `null` when the model is not active. There is deliberately no `--out`
+/// flag: JSON goes to stdout like every other engram JSON output.
+fn bench_report_json(report: &BenchReport, requested_rows: usize) -> serde_json::Value {
+    let profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+    let features = if cfg!(feature = "semantic") {
+        "BM25-only (semantic fusion ON)"
+    } else {
+        "BM25-only"
+    };
+    let queries = report
+        .queries
+        .iter()
+        .map(|q| {
+            #[cfg(feature = "semantic")]
+            let fused = serde_json::Value::from(q.fused_median.map(ms));
+            #[cfg(not(feature = "semantic"))]
+            let fused = serde_json::Value::Null;
+            serde_json::json!({
+                "query": q.query,
+                "scope": q.scope,
+                "median_ms": ms(q.median),
+                "min_ms": ms(q.min),
+                "max_ms": ms(q.max),
+                "fused_median_ms": fused,
+            })
+        })
+        .collect::<Vec<_>>();
+    let kinds = report
+        .kinds
+        .iter()
+        .map(|k| {
+            serde_json::json!({
+                "kind": k.kind,
+                "groups": k.groups,
+                "archived": k.archived,
+                "elapsed_ms": ms(k.elapsed),
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut root = serde_json::json!({
+        "schema": "engram-bench-v1",
+        "timestamp": now_ts(),
+        "build": {
+            "version": env!("CARGO_PKG_VERSION"),
+            "profile": profile,
+            "features": features,
+        },
+        "tier": {
+            "rows": report.rows,
+            "requested_rows": requested_rows,
+        },
+        "seed": {
+            "rows": report.rows,
+            "elapsed_ms": ms(report.seed),
+            "rows_per_s": report.rows as f64 / report.seed.as_secs_f64(),
+        },
+        "queries": queries,
+        "kinds": kinds,
+    });
+    #[cfg(feature = "semantic")]
+    {
+        root["semantic"] = serde_json::json!({
+            "model_load_ms": ms(report.semantic.model_load),
+            "reindex": report.semantic.reindex.as_ref().map(|r| {
+                serde_json::json!({
+                    "rows": r.rows,
+                    "embedded": r.embedded,
+                    "elapsed_ms": ms(r.elapsed),
+                    "rows_per_s": r.rows as f64 / r.elapsed.as_secs_f64(),
+                })
+            }),
+        });
+    }
+    #[cfg(not(feature = "semantic"))]
+    {
+        root["semantic"] = serde_json::Value::Null;
+    }
+    root
 }
 
 fn print_bench_report(report: &BenchReport, requested_rows: usize) {
@@ -2019,6 +2276,16 @@ fn print_bench_report(report: &BenchReport, requested_rows: usize) {
     );
     if cfg!(debug_assertions) {
         eprintln!("warning: debug build — timings are NOT representative; rebuild with --release");
+        #[cfg(feature = "semantic")]
+        if report.semantic.active {
+            // The fused column moves much more between profiles than the
+            // BM25 column: embedder inference dominates and is slower by
+            // orders of magnitude in a debug build.
+            eprintln!(
+                "warning: the semantic dimension is even more profile-sensitive — debug-build \
+                 embedder inference inflates FUSED-MEDIAN far beyond production latency"
+            );
+        }
     }
     println!(
         "seed: {} rows in {} ({:.0} rows/s)",
@@ -2026,26 +2293,103 @@ fn print_bench_report(report: &BenchReport, requested_rows: usize) {
         fmt_dur(report.seed),
         report.rows as f64 / report.seed.as_secs_f64()
     );
+    #[cfg(feature = "semantic")]
+    {
+        if report.semantic.active {
+            print!(
+                "semantic: model loaded in {}",
+                fmt_dur(report.semantic.model_load)
+            );
+            if let Some(r) = &report.semantic.reindex {
+                print!(
+                    " | reindex: {} rows in {} ({:.0} rows/s)",
+                    r.embedded,
+                    fmt_dur(r.elapsed),
+                    r.rows as f64 / r.elapsed.as_secs_f64()
+                );
+            }
+            println!();
+        } else {
+            eprintln!(
+                "note: semantic dimension skipped (model not active) — with no local model cache \
+                 a semantic build downloads the model (~449 MB) on first run"
+            );
+        }
+    }
 
     println!();
     println!("Retrieval latency (search_core full pipeline):");
-    println!(
-        "  {:<72.72} {:<8} {:>12} {:>12} {:>12}",
-        "QUERY", "SCOPE", "MEDIAN", "MIN", "MAX"
-    );
-    for q in &report.queries {
+    #[cfg(not(feature = "semantic"))]
+    {
         println!(
             "  {:<72.72} {:<8} {:>12} {:>12} {:>12}",
-            q.query,
-            q.scope,
-            fmt_dur(q.median),
-            fmt_dur(q.min),
-            fmt_dur(q.max)
+            "QUERY", "SCOPE", "MEDIAN", "MIN", "MAX"
         );
+        for q in &report.queries {
+            println!(
+                "  {:<72.72} {:<8} {:>12} {:>12} {:>12}",
+                q.query,
+                q.scope,
+                fmt_dur(q.median),
+                fmt_dur(q.min),
+                fmt_dur(q.max)
+            );
+        }
+    }
+    #[cfg(feature = "semantic")]
+    if report.semantic.active {
+        println!(
+            "  {:<72.72} {:<8} {:>12} {:>12} {:>10}",
+            "QUERY", "SCOPE", "BM25-MEDIAN", "FUSED-MEDIAN", "Δ"
+        );
+        for q in &report.queries {
+            match q.fused_median {
+                Some(fused) => println!(
+                    "  {:<72.72} {:<8} {:>12} {:>12} {:>10}",
+                    q.query,
+                    q.scope,
+                    fmt_dur(q.median),
+                    fmt_dur(fused),
+                    fmt_delta(q.median, fused)
+                ),
+                None => println!(
+                    "  {:<72.72} {:<8} {:>12} {:>12} {:>10}",
+                    q.query,
+                    q.scope,
+                    fmt_dur(q.median),
+                    "-",
+                    "-"
+                ),
+            }
+        }
+    } else {
+        println!(
+            "  {:<72.72} {:<8} {:>12} {:>12} {:>12}",
+            "QUERY", "SCOPE", "MEDIAN", "MIN", "MAX"
+        );
+        for q in &report.queries {
+            println!(
+                "  {:<72.72} {:<8} {:>12} {:>12} {:>12}",
+                q.query,
+                q.scope,
+                fmt_dur(q.median),
+                fmt_dur(q.min),
+                fmt_dur(q.max)
+            );
+        }
     }
     if let Some(hit) = &report.needle_top_hit {
+        #[cfg(feature = "semantic")]
+        let source = if report.semantic.active {
+            "fused"
+        } else {
+            "BM25"
+        };
+        #[cfg(not(feature = "semantic"))]
+        let source = "BM25";
         println!(
-            "  needle sanity (informational): discriminative query top-1 = {hit} (expected {})",
+            "  needle sanity (informational): discriminative query top-1 = {hit} ({source}; \
+             expected {})",
             crate::retrieval::eval::SCALE_NEEDLE
         );
     }
@@ -3875,26 +4219,53 @@ not json at all
 
     #[test]
     fn bench_scale_parses_positional_rows() {
-        // No argument → the eval scale-suite corpus size.
-        assert_eq!(
-            parse_bench_scale(&[]).unwrap(),
-            crate::retrieval::eval::SCALE_CORPUS_ROWS
-        );
-        assert_eq!(parse_bench_scale(&["10000".to_string()]).unwrap(), 10000);
-        // Flags and junk are rejected fail-loud (no silent fallback).
-        assert!(parse_bench_scale(&["--near".to_string()]).is_err());
-        assert!(parse_bench_scale(&["abc".to_string()]).is_err());
-        assert!(parse_bench_scale(&["0".to_string()]).is_err());
-        assert!(parse_bench_scale(&["1120".to_string(), "extra".to_string()]).is_err());
+        // No argument → the eval scale-suite corpus size, no --json.
+        let default = parse_bench_args(&[]).unwrap();
+        assert_eq!(default.rows, crate::retrieval::eval::SCALE_CORPUS_ROWS);
+        assert!(!default.json);
+        let scaled = parse_bench_args(&["10000".to_string()]).unwrap();
+        assert_eq!(scaled.rows, 10000);
+        assert!(!scaled.json);
+        // --json combines with the positional rows in either order.
+        let jsoned = parse_bench_args(&["10000".to_string(), "--json".to_string()]).unwrap();
+        assert_eq!(jsoned.rows, 10000);
+        assert!(jsoned.json);
+        let flag_first = parse_bench_args(&["--json".to_string(), "500".to_string()]).unwrap();
+        assert_eq!(flag_first.rows, 500);
+        assert!(flag_first.json);
+        // Unknown flags are rejected fail-loud (no silent fallback — the
+        // `init` incident policy), as are junk rows, zero scale and a second
+        // positional argument.
+        assert!(parse_bench_args(&["--near".to_string()]).is_err());
+        assert!(parse_bench_args(&["--out".to_string(), "x".to_string()]).is_err());
+        assert!(parse_bench_args(&["abc".to_string()]).is_err());
+        assert!(parse_bench_args(&["0".to_string()]).is_err());
+        assert!(parse_bench_args(&["1120".to_string(), "extra".to_string()]).is_err());
+    }
+
+    /// Open a throwaway temp-file DB for a `run_bench` test (the same
+    /// isolation the `bench` command uses; removed on exit).
+    fn bench_test_db() -> std::path::PathBuf {
+        let tmp = std::env::temp_dir().join(format!("engram-bench-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        tmp.join("memory.db")
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "semantic",
+        ignore = "the semantic build's bench dimension triggers a real model load — covered by bench_semantic_smoke_small_corpus"
+    )]
     fn bench_run_smoke_on_small_corpus() {
         // Structure-only assertions — no timing thresholds (flaky-proof);
         // the numbers themselves are baseline material, not a contract.
-        let repo = MemoryRepository::new_in_memory().unwrap();
-        repo.initialize_schema().unwrap();
-        let report = run_bench(repo, 40).unwrap();
+        // (Ignored on semantic builds: run_bench opens a fused provider that
+        // needs the local model; the #[ignore] smoke below covers the same
+        // structure plus the semantic paths.)
+        let db_path = bench_test_db();
+        let tmp = db_path.parent().unwrap().to_path_buf();
+        let report = run_bench(&db_path, 40).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
         assert_eq!(report.rows, 40);
         assert_eq!(report.queries.len(), BENCH_QUERIES.len());
         assert_eq!(report.kinds.len(), crate::storage::MemoryKind::all().len());
@@ -3907,6 +4278,167 @@ not json at all
                 "kind timing must be recorded: {k:?}"
             );
         }
+    }
+
+    /// A hand-built report for the JSON schema test — no DB, no model: the
+    /// schema shape must hold on BOTH feature sets.
+    #[cfg(not(feature = "semantic"))]
+    fn sample_bench_report() -> BenchReport {
+        BenchReport {
+            rows: 40,
+            seed: Duration::from_millis(5),
+            queries: vec![BenchQueryTiming {
+                query: "storage",
+                scope: "*",
+                median: Duration::from_millis(9),
+                min: Duration::from_millis(8),
+                max: Duration::from_millis(10),
+            }],
+            kinds: vec![BenchKindTiming {
+                kind: "episodic",
+                groups: 10,
+                archived: 0,
+                elapsed: Duration::from_millis(4),
+            }],
+            needle_top_hit: Some("sc-de-0000".into()),
+        }
+    }
+
+    #[cfg(feature = "semantic")]
+    fn sample_bench_report() -> BenchReport {
+        BenchReport {
+            rows: 40,
+            seed: Duration::from_millis(5),
+            queries: vec![BenchQueryTiming {
+                query: "storage",
+                scope: "*",
+                median: Duration::from_millis(9),
+                min: Duration::from_millis(8),
+                max: Duration::from_millis(10),
+                fused_median: Some(Duration::from_millis(15)),
+                fused_hits: Some(5),
+            }],
+            kinds: vec![BenchKindTiming {
+                kind: "episodic",
+                groups: 10,
+                archived: 0,
+                elapsed: Duration::from_millis(4),
+            }],
+            needle_top_hit: Some("sc-de-0000".into()),
+            semantic: BenchSemanticTiming {
+                model_load: Duration::from_millis(700),
+                active: true,
+                reindex: Some(BenchReindexTiming {
+                    rows: 40,
+                    embedded: 40,
+                    elapsed: Duration::from_millis(200),
+                }),
+            },
+        }
+    }
+
+    #[test]
+    fn bench_json_schema_shape() {
+        // Key-complete / typed / valid-value checks of the engram-bench-v1
+        // schema, on a hand-built report (no model needed either feature set).
+        let v = bench_report_json(&sample_bench_report(), 40);
+        assert_eq!(v["schema"], "engram-bench-v1");
+        assert!(v["timestamp"].is_i64(), "epoch seconds");
+        assert_eq!(v["build"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            v["build"]["profile"],
+            if cfg!(debug_assertions) {
+                "debug"
+            } else {
+                "release"
+            }
+        );
+        assert!(v["build"]["features"].as_str().unwrap().contains("BM25"));
+        assert_eq!(v["tier"]["rows"], 40);
+        assert_eq!(v["tier"]["requested_rows"], 40);
+        assert_eq!(v["seed"]["rows"], 40);
+        assert_eq!(v["seed"]["elapsed_ms"].as_f64().unwrap(), 5.0);
+        assert_eq!(v["seed"]["rows_per_s"].as_f64().unwrap(), 8000.0);
+        let queries = v["queries"].as_array().unwrap();
+        assert_eq!(queries.len(), 1);
+        let q = &queries[0];
+        assert_eq!(q["query"], "storage");
+        assert_eq!(q["scope"], "*");
+        assert_eq!(q["median_ms"].as_f64().unwrap(), 9.0);
+        assert_eq!(q["min_ms"].as_f64().unwrap(), 8.0);
+        assert_eq!(q["max_ms"].as_f64().unwrap(), 10.0);
+        // kinds: millisecond f64s.
+        let kinds = v["kinds"].as_array().unwrap();
+        assert_eq!(kinds.len(), 1);
+        assert_eq!(kinds[0]["kind"], "episodic");
+        assert_eq!(kinds[0]["groups"], 10);
+        assert_eq!(kinds[0]["archived"], 0);
+        assert_eq!(kinds[0]["elapsed_ms"].as_f64().unwrap(), 4.0);
+        // semantic block: object with ms number + reindex on semantic builds,
+        // null otherwise.
+        #[cfg(feature = "semantic")]
+        {
+            let sem = &v["semantic"];
+            assert!(sem.is_object());
+            assert_eq!(sem["model_load_ms"].as_f64().unwrap(), 700.0);
+            let reindex = &sem["reindex"];
+            assert!(reindex.is_object());
+            assert_eq!(reindex["rows"], 40);
+            assert_eq!(reindex["embedded"], 40);
+            assert_eq!(reindex["elapsed_ms"].as_f64().unwrap(), 200.0);
+            assert_eq!(reindex["rows_per_s"].as_f64().unwrap(), 200.0);
+            assert_eq!(q["fused_median_ms"].as_f64().unwrap(), 15.0);
+        }
+        #[cfg(not(feature = "semantic"))]
+        {
+            assert!(v["semantic"].is_null());
+            assert!(q["fused_median_ms"].is_null());
+        }
+    }
+
+    #[cfg(feature = "semantic")]
+    #[test]
+    #[ignore = "requires the local embedding model in ~/.engram/models; run manually with --features semantic"]
+    fn bench_semantic_smoke_small_corpus() {
+        // Full-chain health lock on an 8-row corpus (2 groups × 4 kinds):
+        // seed → BM25 baseline → model warm → reindex → fused queries.
+        // Chain health only — no timing numbers are asserted (bench is a
+        // no-thresholds measurement tool; the numbers are baseline material).
+        let db_path = bench_test_db();
+        let tmp = db_path.parent().unwrap().to_path_buf();
+        let report = run_bench(&db_path, 8).unwrap();
+        let _ = std::fs::remove_dir_all(tmp);
+
+        let sem = &report.semantic;
+        assert!(sem.active, "the local model must load for the smoke test");
+        assert!(
+            sem.model_load > Duration::ZERO,
+            "model-load timing must be recorded"
+        );
+        let reindex = sem.reindex.as_ref().expect("reindex runs when active");
+        assert_eq!(reindex.rows, 8, "all corpus rows scanned");
+        assert_eq!(reindex.embedded, 8, "all corpus rows embedded");
+
+        for (i, q) in report.queries.iter().enumerate() {
+            assert!(
+                q.fused_median.is_some(),
+                "fused median recorded for query {i}: {q:?}"
+            );
+            // The long NL query pins marker0008, which needs ≥9 rows (group
+            // 8 does not exist here) — the 8-row corpus legitimately returns
+            // empty for it; the other two queries must hit.
+            if i < 2 {
+                assert!(
+                    q.fused_hits.unwrap_or_default() > 0,
+                    "fused query {i} must hit on the 8-row corpus: {q:?}"
+                );
+            }
+        }
+        assert_eq!(
+            report.needle_top_hit.as_deref(),
+            Some(crate::retrieval::eval::SCALE_NEEDLE),
+            "fused top-1 for the needle query must still be the discriminative decision"
+        );
     }
 
     #[test]

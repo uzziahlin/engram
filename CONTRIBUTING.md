@@ -6,7 +6,7 @@ Thank you for your interest in contributing to Engram! This guide will help you 
 
 ### Prerequisites
 
-- **Rust** 1.75+ (install via [rustup](https://rustup.rs/))
+- **Rust** 1.89+ (install via [rustup](https://rustup.rs/); the MSRV is pinned as `rust-version` in `Cargo.toml`)
 - **Git** 2.0+
 - A C compiler (for `rusqlite` bundled build — GCC/Clang/MSVC)
 

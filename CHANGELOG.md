@@ -5,6 +5,17 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.16.0] - 2026-12-10
+
+> Performance baseline slice 2: machine-readable `--json` output + the semantic dimensions (model-load / reindex throughput / fused-vs-BM25 latency) — completing the offline benchmark harness started in v0.15.0.
+
+### Added
+- **`engram bench --json`**: the report is now machine-readable on stdout — `engram-bench-v1` schema (epoch timestamp, build version/profile/features, tier, seed throughput, per-query latency, consolidation per-kind timings, semantic block), timings unified in milliseconds; unknown flags still fail-loud and there is deliberately no `--out` file flag (stdout redirection per the init-discipline).
+- **Semantic dimensions in bench** (`--features semantic` + local model; **graceful degradation** — when the model can't load, a stderr warning explains and the BM25-only numbers still stand with `semantic: null`): model-load timing is measured **separately from inference** via an explicit warm step (`search_core`'s own `is_active()` check would otherwise fold the 0.35–5 s model load into the first warmup — the naive "baseline first, warm later" ordering was measured to contaminate the BM25 baseline through the empty-vector-arm fuse path, so the harness runs dual connections with the baseline provider hard-disabled); reindex throughput timed around the full embedding pass; fused-vs-BM25 comparison columns in the same table with the needle top-1 sentinel preserved. First measured baselines (release, 1120-row tier, two independent runs): model load 0.35–1.0 s; reindex 1120 rows 26.6–29.8 s (**38–42 rows/s — the batch-1 embed path is now a measured structural bottleneck** and the natural next optimization); fused latency 8.6–18.1 ms vs BM25 0.4–1.8 ms. An `#[ignore]` 8-row smoke test locks the full chain (seed → warm → reindex → fused query, needle top-1 asserted) without asserting timings.
+
+### Fixed
+- CONTRIBUTING.md MSRV drift ("Rust 1.75+" → "1.89+", the v0.14.0-era value).
+
 ## [0.15.0] - 2026-12-09
 
 > Performance baseline slice 1: the `engram bench` subcommand (offline, CI-gate-free timing harness) + `init` fail-loud.
