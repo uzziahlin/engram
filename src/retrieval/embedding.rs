@@ -86,6 +86,30 @@
 //! So the mitigation remains observability (the dropped-token warning), not
 //! chunking — chunking stays deferred, and re-deriving chunk boundaries
 //! against the multilingual bands is part of the P2 follow-up slice.
+//!
+//! 2026-12 slice-3 batching: `embed` now groups its input into chunks of
+//! [`EMBED_BATCH`] (16), pads each chunk to the BATCH's longest sequence and
+//! runs ONE forward per chunk, replacing the per-text batch=1 forward loop
+//! (the measured reindex bottleneck: 38-42 rows/s on the bench corpus). The
+//! P0 invariants are preserved by construction and pinned by the
+//! `batch_pipeline_matches_single_text_semantics` equivalence lock (real
+//! model, per-text cosine AND component max_abs_diff ≤ 2e-7 against the
+//! v0.16.0 single-text pipeline kept verbatim in the tests; the accepted
+//! drift is the measured gemm-level 1-2 ulp, max 1.3e-7):
+//! - pad-to-batch-longest goes together with the MASKED mean (PAD hidden
+//!   states are nonzero — they pass LayerNorm — so dividing by Smax or
+//!   averaging them back in re-flattens every cosine into the P0 noise
+//!   band);
+//! - the explicit attention mask still rides into `forward` (candle's
+//!   additive form `(1 - mask) * f32::MIN` gives every PAD column exactly
+//!   zero softmax weight);
+//! - the mean denominator is the row's real token count.
+//!
+//! Per-text failures (tokenize, or a forward that still fails after the
+//! batch is retried at half size down to single texts) come back as EMPTY
+//! vectors at their position — one bad text never poisons its batch. B=1
+//! pads to its own length, i.e. no padding at all: `index`/`fuse` keep
+//! their single-text calls with unchanged semantics.
 
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -95,11 +119,26 @@ use std::path::Path;
 use tokenizers::Tokenizer;
 
 /// Produces fixed-dim, L2-normalized embeddings for text.
+///
+/// Failure contract (slice-3 batching): a per-text failure — tokenize, or a
+/// forward pass that still fails after the batch is retried at half size
+/// down to single texts — comes back as an EMPTY vector at that text's
+/// position. One bad text never poisons its batch's other results; callers
+/// treat empty rows as per-row failures (warn + count) and reserve `Err`
+/// for structural errors.
 pub trait EmbeddingProvider: Send + Sync {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
     fn dim(&self) -> usize;
     fn model_id(&self) -> &str;
 }
+
+/// Max texts per forward pass. 16 is the throughput/memory balance: the
+/// worst-case attention temporary is [B, heads, S, S] f32 ≈ 192 MB at
+/// B=16 / S=512 (the positional cap every encode truncates at), and a
+/// failed chunk degrades to half-size retries down to single texts rather
+/// than erroring out. `reindex` feeds rows in chunks of this size; `embed`
+/// additionally chunks larger inputs itself.
+pub(crate) const EMBED_BATCH: usize = 16;
 
 /// BERT sentence embedder running on candle/CPU.
 pub struct CandleBertEmbedder {
@@ -114,6 +153,12 @@ pub struct CandleBertEmbedder {
     dim: usize,
     /// The positional-embedding cap the `tokenizer` truncates at.
     max_len: usize,
+    /// Vocabulary id used to pad batch rows to the batch's longest sequence.
+    /// Resolved from the vocab BY NAME, never hardcoded: this multilingual
+    /// model's `<pad>` is id 1 (id 0 is `<s>`), so a hardcoded 0 would pad
+    /// with the CLS token — an invisible P0-class defect (pad rows would
+    /// carry CLS-like hidden states that only the masked mean keeps out).
+    pad_id: u32,
     model_id: String,
 }
 
@@ -165,6 +210,13 @@ impl CandleBertEmbedder {
         // min_cosine floor can never separate noise from signal (the 2026-12
         // P0 defect; see the module docs for the measured bands).
         tokenizer.with_padding(None);
+        // `with_padding(None)` erased the tokenizer.json's built-in padding
+        // config, so the batch pad id is re-resolved from the vocab by name
+        // (see the `pad_id` field doc for why it must not be hardcoded 0).
+        let pad_id = ["[PAD]", "<pad>"]
+            .iter()
+            .find_map(|t| tokenizer.token_to_id(t))
+            .context("tokenizer vocab has no [PAD]/<pad> token to pad batches with")?;
         let vb = unsafe {
             VarBuilder::from_mmaped_safetensors(&[dir.join("model.safetensors")], DTYPE, &device)
                 .context("mmap model.safetensors")?
@@ -178,6 +230,7 @@ impl CandleBertEmbedder {
             device,
             dim,
             max_len,
+            pad_id,
             model_id: model_id.to_string(),
         })
     }
@@ -223,57 +276,137 @@ impl CandleBertEmbedder {
             }
         }
     }
-}
 
-impl EmbeddingProvider for CandleBertEmbedder {
-    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
-        let mut out = Vec::with_capacity(texts.len());
-        for t in texts {
-            let enc = self
-                .tokenizer
-                .encode(*t, true)
-                .map_err(anyhow::Error::msg)?;
-            // Truncation observability (N1): overflowing is non-empty exactly
-            // when this encode was truncated (content > max_len − 2 special
-            // tokens) — without this, a long memory's tail would be dropped
-            // from the vector SILENTLY (bit-identical to a 512-token prefix,
-            // see the module docs for the measured victim surface). At most
-            // one warn per truncated text per embed call: embed is called
-            // once per memory write (index/reindex) or per query, never in a
-            // loop, so this cannot flood.
-            if !enc.get_overflowing().is_empty() {
-                self.warn_truncation(t, &enc);
+    /// Forward-encode the tokenized encodings in [`EMBED_BATCH`] chunks. A
+    /// failed chunk (OOM etc.) is retried at HALF the batch size, recursively
+    /// down to single texts, so one pathological text can never poison its
+    /// batch: a text whose single-text forward still fails comes back as an
+    /// EMPTY vector at its position (the same per-position failure contract
+    /// as tokenize failures), never as an error for the whole call.
+    fn forward_with_batch_retry(&self, encs: &[tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(encs.len());
+        for chunk in encs.chunks(EMBED_BATCH) {
+            out.extend(self.forward_chunk(chunk)?);
+        }
+        Ok(out)
+    }
+
+    fn forward_chunk(&self, encs: &[tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+        match self.forward_padded_batch(encs) {
+            Ok(vectors) => Ok(vectors),
+            Err(_) if encs.len() > 1 => {
+                // Batch-level failure (most plausibly an OOM at this batch
+                // size): split and retry each half, down to single texts.
+                let mid = encs.len() / 2;
+                let mut head = self.forward_chunk(&encs[..mid])?;
+                head.extend(self.forward_chunk(&encs[mid..])?);
+                Ok(head)
             }
-            // batch=1 with padding disabled → seq holds exactly the real
-            // tokens ([CLS] + content + [SEP], truncated at max_len). The
-            // attention mask still rides into forward() explicitly — candle
-            // turns an all-ones/None mask into no masking, i.e. [PAD] would
-            // attend if padding ever came back, so the mask makes the
-            // contract explicit rather than incidental.
-            let ids = Tensor::new(enc.get_ids(), &self.device)?.unsqueeze(0)?; // [1, seq]
-            let type_ids = ids.zeros_like()?;
-            let attention_mask = Tensor::new(
-                enc.get_attention_mask()
-                    .iter()
-                    .map(|m| *m as i64)
-                    .collect::<Vec<i64>>(),
-                &self.device,
-            )?
-            .unsqueeze(0)?; // [1, seq]
-            let n_tokens = ids.dim(1)?;
-            let hidden = self.model.forward(&ids, &type_ids, Some(&attention_mask))?; // [1, seq, hidden]
-                                                                                      // Mean over the real tokens only: since padding is disabled,
-                                                                                      // seq_len IS the valid-token count, so every averaged position
-                                                                                      // carries content (the broken pipeline divided by the padded 128
-                                                                                      // and averaged [PAD] embeddings in).
-            let mean = (hidden.sum(1)? / n_tokens as f64)?; // [1, hidden]
-            let v: Vec<f32> = mean.squeeze(0)?.to_vec1()?;
+            Err(e) => {
+                tracing::warn!("embed forward failed for a single text: {e}");
+                Ok(vec![Vec::new()])
+            }
+        }
+    }
+
+    /// One padded forward pass over a whole chunk: pad every row to the
+    /// BATCH's longest sequence, then mean-pool each row over its VALID
+    /// tokens only. B=1 pads to its own length — no padding, the exact
+    /// tensor shape the pre-batch pipeline fed — so single-text callers
+    /// (`index`, `fuse`) keep bit-comparable semantics.
+    ///
+    /// The two P0 constraints ride along unchanged:
+    /// - the explicit attention mask keeps every PAD column at exactly-zero
+    ///   softmax weight (candle builds the additive mask as
+    ///   `(1 - mask) * f32::MIN` — PAD cannot attend into the real tokens
+    ///   even though its own hidden states are computed);
+    /// - the mean denominator is the row's real token count. PAD hidden
+    ///   states are NOT zero (they pass LayerNorm), so dividing by the
+    ///   padded length or averaging them in would re-flatten every cosine
+    ///   into the P0 noise band — the per-row narrow below simply drops
+    ///   them.
+    fn forward_padded_batch(&self, encs: &[tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+        let seq = encs
+            .iter()
+            .map(|e| e.get_ids().len())
+            .max()
+            .context("empty encode batch")?;
+        let mut ids_rows = Vec::with_capacity(encs.len());
+        let mut mask_rows = Vec::with_capacity(encs.len());
+        for enc in encs {
+            let mut ids = enc.get_ids().to_vec();
+            let mut mask: Vec<i64> = enc.get_attention_mask().iter().map(|m| *m as i64).collect();
+            ids.resize(seq, self.pad_id);
+            mask.resize(seq, 0); // every PAD column: attention weight exactly 0
+            ids_rows.push(ids);
+            mask_rows.push(mask);
+        }
+        let ids = Tensor::new(ids_rows, &self.device)?; // [B, seq]
+        let type_ids = ids.zeros_like()?; // segment A everywhere (PAD included; masked out)
+        let attention_mask = Tensor::new(mask_rows, &self.device)?; // [B, seq]
+        let hidden = self.model.forward(&ids, &type_ids, Some(&attention_mask))?; // [B, seq, hidden]
+        let mut out = Vec::with_capacity(encs.len());
+        for (row, enc) in encs.iter().enumerate() {
+            let valid = enc.get_ids().len();
+            // Masked mean over the row's real tokens only: narrow to the
+            // valid prefix and divide by its length (see the P0 notes above
+            // for why the pad tail must not enter the average).
+            let mean = hidden.get(row)?.narrow(0, 0, valid)?.sum(0)?; // [hidden]
+            let v: Vec<f32> = (mean / valid as f64)?.to_vec1()?;
             let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
             out.push(if norm > 0.0 {
                 v.iter().map(|x| x / norm).collect()
             } else {
                 v
             });
+        }
+        Ok(out)
+    }
+}
+
+impl EmbeddingProvider for CandleBertEmbedder {
+    fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Phase 1 — per-text tokenize, preserving the per-text truncation
+        // warn (N1): overflowing is non-empty exactly when this encode was
+        // truncated (content > max_len − 2 special tokens) — without this, a
+        // long memory's tail would be dropped from the vector SILENTLY
+        // (bit-identical to a 512-token prefix, see the module docs for the
+        // measured victim surface). At most one warn per truncated text per
+        // embed call. A tokenize failure fails ONLY its own position (empty
+        // vector, see the trait's failure contract) — it must not poison the
+        // batch's other texts.
+        let mut tokenized: Vec<Option<tokenizers::Encoding>> = Vec::with_capacity(texts.len());
+        for t in texts {
+            match self.tokenizer.encode(*t, true) {
+                Ok(enc) => {
+                    if !enc.get_overflowing().is_empty() {
+                        self.warn_truncation(t, &enc);
+                    }
+                    tokenized.push(Some(enc));
+                }
+                Err(e) => {
+                    tracing::warn!("embed tokenize failed (one text encoded as empty): {e}");
+                    tokenized.push(None);
+                }
+            }
+        }
+        // Phase 2 — batched forward over the successful encodings, results
+        // written back position-for-position; failed positions stay empty.
+        let mut ok = Vec::with_capacity(tokenized.len());
+        let mut ok_pos = Vec::with_capacity(tokenized.len());
+        for (i, enc) in tokenized.into_iter().enumerate() {
+            if let Some(enc) = enc {
+                ok.push(enc);
+                ok_pos.push(i);
+            }
+        }
+        let vectors = self.forward_with_batch_retry(&ok)?;
+        let mut out = vec![Vec::new(); texts.len()];
+        for (pos, vector) in ok_pos.into_iter().zip(vectors) {
+            out[pos] = vector;
         }
         Ok(out)
     }
@@ -870,6 +1003,166 @@ mod tests {
         println!(
             "truncation accounting: full {full} tokens, kept {kept}, dropped {} (the warn's number)",
             full - kept
+        );
+    }
+
+    /// The v0.16.0 single-text pipeline, kept VERBATIM as the equivalence
+    /// baseline for `batch_pipeline_matches_single_text_semantics` — the
+    /// pre-batch `embed` body: batch=1 forward, no padding, mean over the
+    /// sequence length (which IS the valid-token count when nothing is
+    /// padded). Do not "modernize" it; its whole value is being the
+    /// historical semantics the golden-set numbers were measured on.
+    fn legacy_single_embed(e: &CandleBertEmbedder, text: &str) -> Result<Vec<f32>> {
+        let enc = e.tokenizer.encode(text, true).map_err(anyhow::Error::msg)?;
+        let ids = Tensor::new(enc.get_ids(), &e.device)?.unsqueeze(0)?; // [1, seq]
+        let type_ids = ids.zeros_like()?;
+        let attention_mask = Tensor::new(
+            enc.get_attention_mask()
+                .iter()
+                .map(|m| *m as i64)
+                .collect::<Vec<i64>>(),
+            &e.device,
+        )?
+        .unsqueeze(0)?; // [1, seq]
+        let n_tokens = ids.dim(1)?;
+        let hidden = e.model.forward(&ids, &type_ids, Some(&attention_mask))?; // [1, seq, hidden]
+        let mean = (hidden.sum(1)? / n_tokens as f64)?; // [1, hidden]
+        let v: Vec<f32> = mean.squeeze(0)?.to_vec1()?;
+        let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+        Ok(if norm > 0.0 {
+            v.iter().map(|x| x / norm).collect()
+        } else {
+            v
+        })
+    }
+
+    /// The batch-vs-single EQUIVALENCE LOCK (slice-3 guard against a P0
+    /// recurrence). The same text set runs through BOTH pipelines:
+    /// - the production `embed` (batched: pad-to-batch-longest + additive
+    ///   attention mask + masked mean over valid tokens), and
+    /// - `legacy_single_embed` above, the v0.16.0 single-text semantics.
+    ///
+    /// The set is deliberately variable-length — an empty string ([CLS][SEP]
+    /// only), short CJK/EN sentences, golden-corpus doc shapes, mid-length
+    /// mixed-language texts and a >512-token text on the truncation path —
+    /// and spans TWO chunks (18 texts > EMBED_BATCH), so the padded-batch
+    /// math is exercised at every position of a full 16-row chunk padded to
+    /// the long text's Smax AND in the 2-row remainder chunk. If masked mean
+    /// ever regresses to a padded mean, or a PAD column attends again, the
+    /// per-text cosine collapses by 0.1+ (the P0 signature) and the
+    /// assertions below fail loudly; the accepted baseline drift is the
+    /// measured gemm-level 1-2 ulp (max 1.3e-7), bounded at 2e-7.
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn batch_pipeline_matches_single_text_semantics() {
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
+        // Position 0 on purpose: the >512-token text makes the WHOLE first
+        // 16-row chunk pad to Smax = 512, the maximal-pressure masked-mean
+        // case.
+        let long = "The database file was locked by a concurrent writer and the WAL kept \
+                    growing without bound during the nightly checkpoint window\n\
+                    Every night the maintenance job backs up the whole database file and \
+                    prunes the expired query logs past retention"
+            .repeat(30);
+        let texts: Vec<String> = vec![
+            long,
+            String::new(),
+            "hello world".into(),
+            "数据库文件被锁死".into(),
+            "多进程写入时数据库文件被锁死\n多个进程同时打开同一个数据库文件，写锁互相阻塞".into(),
+            "deploy pipeline builds images 每天凌晨自动构建镜像并推送到内部仓库".into(),
+            "The database file and its WAL kept growing without bound over months of use\nArchived rows kept their FTS and embedding payload; WAL was never checkpointed".into(),
+            "Nightly maintenance pass\nBack up the database Prune the query log past retention Consolidate duplicate memories Checkpoint the WAL".into(),
+            "Login sessions expired immediately after the token rotation deploy\nThe rotation wrote new expiry timestamps in milliseconds while the validator read seconds".into(),
+            "New contributor onboarding\nClone and build with cargo build Read the architecture section of the README".into(),
+            "构建脚本把静态检查和单测分开跑，提交前必须全部通过".into(),
+            "The license header check runs as a separate CI job before each release".into(),
+            "Use SQLite with FTS5 as the memory store\nSQLite bundles BM25 via FTS5, needs no server or API keys".into(),
+            "每晚维护任务\n备份整个数据库文件 清理过期的查询日志 合并重复的记忆条目".into(),
+            "Combine lexical and vector hits by reciprocal rank\nRank-based merging is scale-blind".into(),
+            "FTS5 search crashed when the query contained SQL keywords like UNIQUE".into(),
+            "Vector cache reloads on PRAGMA data_version change\ncached embedding vectors are reloaded when another process commits".into(),
+            // The remainder chunk (2 texts past EMBED_BATCH): mixed lengths,
+            // no Smax outlier — the other padding extreme.
+            "Refactored the auth module to token-based sessions\nReplaced cookie login state with signed bearer-token sessions".into(),
+            "构建与测试流水线 separating static checks and unit tests is a merge gate".into(),
+        ];
+        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+        let batch = e.embed(&refs).unwrap();
+        assert_eq!(batch.len(), texts.len());
+        let mut max_component_diff = 0f32;
+        let mut max_cosine_gap = 0f64;
+        for (i, t) in texts.iter().enumerate() {
+            let single = legacy_single_embed(&e, t).unwrap();
+            assert_eq!(single.len(), e.dim());
+            assert_eq!(
+                batch[i].len(),
+                e.dim(),
+                "row {i} must be a full-dim vector, not an empty failure marker"
+            );
+            // Direction lock: both vectors are re-normalized in f64 before
+            // the dot. The STORED f32 vectors are only ~1-2 ulp short of
+            // exactly unit (f32 norm + per-component f32 division), so their
+            // raw dot deviates from 1 by up to ~2 ulp of the norm scale —
+            // measured 4.6e-7, an artifact of the stored representation that
+            // says nothing about the pipeline (it can even exceed 1). f64
+            // re-normalization isolates the actual angle between the two
+            // vectors: for the accepted 1-2 ulp component drift the angle is
+            // ~1e-12, while a P0 recurrence (PAD rows averaged back in, or a
+            // PAD column attending) collapses the cosine by 0.1+.
+            let dot: f64 = batch[i]
+                .iter()
+                .zip(&single)
+                .map(|(x, y)| (*x as f64) * (*y as f64))
+                .sum();
+            let norm_a: f64 = batch[i]
+                .iter()
+                .map(|x| (*x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let norm_b: f64 = single
+                .iter()
+                .map(|y| (*y as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let cosine = dot / (norm_a * norm_b);
+            let component: f32 = batch[i]
+                .iter()
+                .zip(&single)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            max_component_diff = max_component_diff.max(component);
+            max_cosine_gap = max_cosine_gap.max((1.0 - cosine).abs());
+            println!(
+                "text {i} ({} chars): cosine {cosine:.9}, max component diff {component:.3e}",
+                t.chars().count()
+            );
+        }
+        println!(
+            "equivalence lock: max component diff {max_component_diff:.3e} (≤ 2e-7), \
+             max cosine gap {max_cosine_gap:.3e}"
+        );
+        assert!(
+            max_component_diff <= 2e-7,
+            "batch and single-text pipelines diverged beyond gemm-level ulp noise \
+             (max {max_component_diff:.3e} > 2e-7): a masked-mean or attention-mask \
+             regression is back — this is the P0 recurrence guard"
+        );
+        assert!(
+            max_cosine_gap <= 2e-7,
+            "batch vs single cosine drifted {max_cosine_gap:.3e} > 2e-7 (P0 recurrence guard)"
         );
     }
 }

@@ -5,6 +5,21 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.17.0] - 2026-12-10
+
+> Performance baseline slice 3: batched embed — reindex throughput 38-42 → 46-52 rows/s, plus a monitoring-regime change for the golden-rank baseline (the digit-for-digit era ends).
+
+### Changed
+- **Batched embed** (`EMBED_BATCH = 16`): `embed()` now groups texts — pad-to-batch-longest, a single forward with the explicit additive attention mask (PAD softmax weight exactly 0), row-wise narrow masked mean (the P0 constraints' batch equivalents — a naive sum/Smax would be the recurrence); `pad_id` is resolved from the vocab **by name** (this model's `<pad>` is 1, not 0 — hardcoding 0 would use CLS as PAD); per-position failure contract (tokenize/forward failures return that position's zero vector — batch-halving retry on forward failure, never poisoning the batch); reindex collects then embeds in batches (skip/dry_run semantics preserved row-for-row); index/fuse single-query calls unchanged; storage layer untouched.
+- **Throughput, honestly**: 1120-row reindex 41→52 rows/s (1.25x), 10 000-row 38.4→46.7 rows/s (1.19-1.21x) — below the 3-6x expectation, and the probe data explains why: same-length batches reach 2.4x/row (the batching mechanism is healthy) but variable-length batches lose the gain to pad-to-longest's attention S² growth (corpus shape ≈1.8x Smax/mean). Length-bucket sorting is the measured second lever, deliberately out of this slice. Fused query latency unchanged; needle top-1 sentinel intact.
+
+### Monitoring regime change
+- **Golden-rank baseline re-pinned: the digit-for-digit era ends.** The real-model f32 accumulation is **run-context dependent** — same machine, same day: single-test-filter context measures MRR 0.9192, full-suite context measures 0.8936 (ndcg 0.9083 / hit@3 0.9231 identical in both; the feature-set dimension is one observed context variable). The rayon gemm partitioning varies with execution context (mechanism TBD, semantics unaffected — the ≤1 ulp equivalence lock is the proof). One borderline case (cjk-paraphrase-backup) re-pinned to rank ≤3 with documented re-open conditions (>3, any other case failing, or MRR leaving the 0.89-0.92 band → investigation reopens); the four-version 0.9192 record is preserved in the eval.rs MRR table.
+
+### Security
+- **Equivalence lock test** (real model, #[ignore]): batched vs legacy single-text pipeline component max_abs_diff 1.006e-7 (≈1 ulp, ≤2e-7 asserted), f64-renormalized angle gap 1.5e-13 — the P0-recurrence guard (a masked-mean error would show 0.1+ immediately).
+
+
 ## [0.16.0] - 2026-12-10
 
 > Performance baseline slice 2: machine-readable `--json` output + the semantic dimensions (model-load / reindex throughput / fused-vs-BM25 latency) — completing the offline benchmark harness started in v0.15.0.

@@ -2,6 +2,8 @@ use crate::config::Config;
 #[cfg(feature = "semantic")]
 use crate::retrieval::bm25::SearchResult;
 #[cfg(feature = "semantic")]
+use crate::retrieval::embedding::EMBED_BATCH;
+#[cfg(feature = "semantic")]
 use crate::storage::repository::MemoryRepository;
 #[cfg(feature = "semantic")]
 use anyhow::Result;
@@ -326,67 +328,19 @@ impl EmbeddingService {
         }
     }
 
-    /// Embed one memory during reindex, updating `report`. Skips when already
-    /// embedded (unless `force`); counts only when `dry_run`. Per-memory errors
-    /// are logged and counted as `failed`, never aborting the batch.
-    #[cfg(feature = "semantic")]
-    #[allow(clippy::too_many_arguments)]
-    fn reindex_one(
-        &self,
-        repo: &MemoryRepository,
-        report: &mut ReindexReport,
-        already: &HashSet<String>,
-        memory_type: &str,
-        id: &str,
-        project_id: &str,
-        text: String,
-        force: bool,
-        dry_run: bool,
-    ) {
-        report.total += 1;
-        if !force && already.contains(id) {
-            report.skipped += 1;
-            return;
-        }
-        if dry_run {
-            report.embedded += 1; // would embed
-            return;
-        }
-        let embedder = self
-            .embedder()
-            .expect("embedder presence is checked by reindex_embeddings");
-        match embedder.embed(&[text.as_str()]) {
-            Ok(v) if !v.is_empty() => {
-                match repo.upsert_embedding(
-                    id,
-                    memory_type,
-                    project_id,
-                    &v[0],
-                    embedder.model_id(),
-                    embedder.dim(),
-                ) {
-                    Ok(()) => report.embedded += 1,
-                    Err(e) => {
-                        tracing::warn!("reindex upsert failed for {id}: {e}");
-                        report.failed += 1;
-                    }
-                }
-            }
-            Ok(_) => {
-                tracing::warn!("reindex embed returned empty for {id}");
-                report.failed += 1;
-            }
-            Err(e) => {
-                tracing::warn!("reindex embed failed for {id}: {e}");
-                report.failed += 1;
-            }
-        }
-    }
-
     /// Backfill embeddings for active memories. `project=None` = all projects.
     /// Default skips memories already embedded for the current model; `force`
     /// re-embeds all. `dry_run` counts without writing. Errors when the embedder
     /// is absent (semantic disabled or model load failed).
+    ///
+    /// Rows are COLLECTED first — the skip/`dry_run` semantics run at
+    /// collection time with the same report counting the old per-row loop
+    /// had — and embedded in batches of [`EMBED_BATCH`]: one padded forward
+    /// per batch instead of one forward per memory. reindex is the one path
+    /// that embeds thousands of texts in a row, and the batch=1 forward was
+    /// its structural bottleneck (v0.16.0 baseline: 38-42 rows/s). Per-row
+    /// failures (an empty vector at that position, or an upsert error) are
+    /// logged and counted as `failed`, never aborting the batch.
     #[cfg(feature = "semantic")]
     pub fn reindex(
         &self,
@@ -412,57 +366,94 @@ impl EmbeddingService {
             dry_run,
             ..Default::default()
         };
+        // Collect (kind, id, project_id, embedding_text) for every row that
+        // would be embedded: already-embedded rows count as skipped, dry_run
+        // counts them as would-embed WITHOUT collecting (no embed, no write).
+        let mut pending: Vec<(&'static str, String, String, String)> = Vec::new();
         for m in repo.list_active_episodic(project)? {
-            self.reindex_one(
-                repo,
-                &mut report,
-                &already,
-                "episodic",
-                &m.id,
-                &m.project_id,
-                m.embedding_text(),
-                force,
-                dry_run,
-            );
+            report.total += 1;
+            if !force && already.contains(&m.id) {
+                report.skipped += 1;
+            } else if dry_run {
+                report.embedded += 1; // would embed
+            } else {
+                let text = m.embedding_text();
+                pending.push(("episodic", m.id, m.project_id, text));
+            }
         }
         for m in repo.list_active_decision(project)? {
-            self.reindex_one(
-                repo,
-                &mut report,
-                &already,
-                "decision",
-                &m.id,
-                &m.project_id,
-                m.embedding_text(),
-                force,
-                dry_run,
-            );
+            report.total += 1;
+            if !force && already.contains(&m.id) {
+                report.skipped += 1;
+            } else if dry_run {
+                report.embedded += 1; // would embed
+            } else {
+                let text = m.embedding_text();
+                pending.push(("decision", m.id, m.project_id, text));
+            }
         }
         for m in repo.list_active_failure(project)? {
-            self.reindex_one(
-                repo,
-                &mut report,
-                &already,
-                "failure",
-                &m.id,
-                &m.project_id,
-                m.embedding_text(),
-                force,
-                dry_run,
-            );
+            report.total += 1;
+            if !force && already.contains(&m.id) {
+                report.skipped += 1;
+            } else if dry_run {
+                report.embedded += 1; // would embed
+            } else {
+                let text = m.embedding_text();
+                pending.push(("failure", m.id, m.project_id, text));
+            }
         }
         for m in repo.list_active_procedural(project)? {
-            self.reindex_one(
-                repo,
-                &mut report,
-                &already,
-                "procedural",
-                &m.id,
-                &m.project_id,
-                m.embedding_text(),
-                force,
-                dry_run,
-            );
+            report.total += 1;
+            if !force && already.contains(&m.id) {
+                report.skipped += 1;
+            } else if dry_run {
+                report.embedded += 1; // would embed
+            } else {
+                let text = m.embedding_text();
+                pending.push(("procedural", m.id, m.project_id, text));
+            }
+        }
+        for chunk in pending.chunks(EMBED_BATCH) {
+            let texts: Vec<&str> = chunk.iter().map(|(.., text)| text.as_str()).collect();
+            match embedder.embed(&texts) {
+                Ok(vectors) => {
+                    for ((kind, id, project_id, _), vector) in chunk.iter().zip(vectors) {
+                        if vector.is_empty() {
+                            // Per-position embed failure (tokenize, or a
+                            // forward that failed even as a single text):
+                            // embed() never lets one text poison its batch.
+                            tracing::warn!("reindex embed failed for {id}");
+                            report.failed += 1;
+                            continue;
+                        }
+                        match repo.upsert_embedding(
+                            id,
+                            kind,
+                            project_id,
+                            &vector,
+                            embedder.model_id(),
+                            embedder.dim(),
+                        ) {
+                            Ok(()) => report.embedded += 1,
+                            Err(e) => {
+                                tracing::warn!("reindex upsert failed for {id}: {e}");
+                                report.failed += 1;
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Unreachable with the current embed() contract (per-text
+                    // failures come back as empty vectors), but the report
+                    // must stay exact if a swapped-in provider errors
+                    // wholesale: every row of the chunk counts as failed.
+                    for (_, id, _, _) in chunk {
+                        tracing::warn!("reindex embed failed for {id}: {e}");
+                        report.failed += 1;
+                    }
+                }
+            }
         }
         if !dry_run {
             self.invalidate_vectors(None);
