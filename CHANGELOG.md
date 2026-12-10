@@ -5,6 +5,20 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.18.0] - 2026-12-10
+
+> Performance baseline slice 4: length-bucketed batching — the measured second lever from v0.17.0. Reindex throughput 46-52 → 74-76 rows/s (1.5-1.6x), with an honest note on where the remaining headroom lives.
+
+### Changed
+- **embed() stable-sorts encodings by token length** before batching: short texts stop paying 512-cap attention prices for long neighbors — the pad-to-batch-longest waste (≈56% on uniform 9-length-tier corpora) drops below 20%. The implementation is an index-array **stable sort** (the owned Encodings never move, zero clones), composed with the existing ok_pos mapping for backfill; **stable sort is load-bearing** — equal-length texts keep their input order so an all-same-length corpus produces byte-identical batches and vectors (sort_unstable would break that guarantee).
+- **reindex feeds 256-row blocks** (REINDEX_BLOCK) instead of 16-row chunks: the sort window becomes block-wide 256 rows (≈1 MB, sort quality essentially global) while embed internally still chunks at EMBED_BATCH=16. Skip/dry_run semantics and per-row report counting preserved row-for-row.
+- **Throughput, measured**: 1120-row reindex 46-52 → 74.4-76.0 rows/s (1.5-1.6x, two independent runs); 10 000-row 67.7-70.5 rows/s. Below the 85-130 prediction band, and the probe data explains why: the non-forward floor (tokenize + collect + SQLite upsert ≈ 8.4 ms/row) is ~45% of end-to-end time on this corpus of short formulaic texts — the prediction assumed forward ≈ 100% share. The predicted 2.4x/row forward-share improvement is real; length-bucket sorting captured the part of it that is reachable end-to-end. The remaining lever is the tokenize/upsert floor (a separate optimization).
+
+### Security
+- **High-pad-ratio pressure lock added**: the equivalence-lock fixture's extreme case (a 16-row chunk all padded to Smax=512) becomes unreachable after embed-internal sorting reorders the fixture — a new direct-call pressure test (1×512-token + 15 short texts, pad ratio 0.907) locks masked-mean correctness at ≤2e-7 (measured 1.192e-7, cosine gap 1.8e-13). The embed-path equivalence lock still passes (1.006e-7).
+- Golden band re-run: MRR 0.9192 ×2 in the [0.89, 0.92] band; ndcg drifted 0.9083→0.9275 (improvement direction, 1-2 ulp batch-composition change — the band does not pin ndcg).
+
+
 ## [0.17.0] - 2026-12-10
 
 > Performance baseline slice 3: batched embed — reindex throughput 38-42 → 46-52 rows/s, plus a monitoring-regime change for the golden-rank baseline (the digit-for-digit era ends).

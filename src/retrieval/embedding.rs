@@ -110,6 +110,23 @@
 //! vectors at their position — one bad text never poisons its batch. B=1
 //! pads to its own length, i.e. no padding at all: `index`/`fuse` keep
 //! their single-text calls with unchanged semantics.
+//!
+//! 2026-12 slice-4 length bucketing: within one `embed` call, Phase 2 now
+//! forwards the successful encodings in STABLE token-length order (a sort
+//! over an index array — the encodings never move, nothing is cloned), so
+//! each [`EMBED_BATCH`] chunk pads to its own length neighborhood instead of
+//! the call's global longest sequence: the attention cost is S² per batch
+//! and a uniform short corpus was paying Babel-512 prices for it. The
+//! stability requirement is load-bearing, not stylistic: equal-length texts
+//! keep their input order, so an all-same-length corpus produces
+//! byte-identical batches — and byte-identical vectors — to the unsorted
+//! pipeline. The bucketing window is the whole `embed` call; `reindex` is
+//! the caller that cares, and it now hands `embed` 256-row blocks (see
+//! `embedding_service`) so the sort spans a wide window while each forward
+//! stays at [`EMBED_BATCH`]. The maximal-pad-pressure shape this removes
+//! from `embed`'s reach (one 512-token row dragging 15 short ones to Smax)
+//! stays pinned by the direct `forward_padded_batch` pressure test below —
+//! the sort would otherwise have silently retired that coverage.
 
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
@@ -136,8 +153,10 @@ pub trait EmbeddingProvider: Send + Sync {
 /// worst-case attention temporary is [B, heads, S, S] f32 ≈ 192 MB at
 /// B=16 / S=512 (the positional cap every encode truncates at), and a
 /// failed chunk degrades to half-size retries down to single texts rather
-/// than erroring out. `reindex` feeds rows in chunks of this size; `embed`
-/// additionally chunks larger inputs itself.
+/// than erroring out. `embed` chunks larger inputs itself, in stable
+/// token-length order (see the module docs); `reindex` feeds 256-row blocks
+/// that this chunking then splits — the block, not the forward, is the
+/// bucketing scope.
 pub(crate) const EMBED_BATCH: usize = 16;
 
 /// BERT sentence embedder running on candle/CPU.
@@ -282,8 +301,12 @@ impl CandleBertEmbedder {
     /// down to single texts, so one pathological text can never poison its
     /// batch: a text whose single-text forward still fails comes back as an
     /// EMPTY vector at its position (the same per-position failure contract
-    /// as tokenize failures), never as an error for the whole call.
-    fn forward_with_batch_retry(&self, encs: &[tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+    /// as tokenize failures), never as an error for the whole call. The
+    /// caller picks the order — `embed` passes its encodings length-sorted
+    /// (via references, no reordering of the owned `Vec`) so each chunk pads
+    /// to a same-length neighborhood; output positions mirror the input
+    /// slice exactly.
+    fn forward_with_batch_retry(&self, encs: &[&tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(encs.len());
         for chunk in encs.chunks(EMBED_BATCH) {
             out.extend(self.forward_chunk(chunk)?);
@@ -291,7 +314,7 @@ impl CandleBertEmbedder {
         Ok(out)
     }
 
-    fn forward_chunk(&self, encs: &[tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+    fn forward_chunk(&self, encs: &[&tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
         match self.forward_padded_batch(encs) {
             Ok(vectors) => Ok(vectors),
             Err(_) if encs.len() > 1 => {
@@ -325,7 +348,7 @@ impl CandleBertEmbedder {
     ///   padded length or averaging them in would re-flatten every cosine
     ///   into the P0 noise band — the per-row narrow below simply drops
     ///   them.
-    fn forward_padded_batch(&self, encs: &[tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+    fn forward_padded_batch(&self, encs: &[&tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
         let seq = encs
             .iter()
             .map(|e| e.get_ids().len())
@@ -403,10 +426,28 @@ impl EmbeddingProvider for CandleBertEmbedder {
                 ok_pos.push(i);
             }
         }
-        let vectors = self.forward_with_batch_retry(&ok)?;
+        // Length bucketing (slice-4): the forward runs over the encodings in
+        // STABLY sorted token-length order, so each EMBED_BATCH chunk pads to
+        // its own neighborhood's longest sequence instead of the call's
+        // global longest — attention is S² per batch and a uniform short
+        // corpus was paying 512-cap prices for it. The sort is over an index
+        // array (the owned Encodings in `ok` never move; only references are
+        // reordered — zero clones), and `sort_by` MUST stay a STABLE sort:
+        // equal-length texts keep their input order, so an all-same-length
+        // corpus produces byte-identical batches — and byte-identical
+        // vectors — to the unsorted pipeline (sort_unstable_by would shuffle
+        // ties and that guarantee would be gone).
+        let mut idx: Vec<usize> = (0..ok.len()).collect();
+        idx.sort_by(|&a, &b| ok[a].get_ids().len().cmp(&ok[b].get_ids().len()));
+        let sorted: Vec<&tokenizers::Encoding> = idx.iter().map(|&j| &ok[j]).collect();
+        let vectors = self.forward_with_batch_retry(&sorted)?;
+        // Backfill: the j-th output vector belongs to ok[idx[j]], whose
+        // original input position is ok_pos[idx[j]] — the existing ok_pos
+        // mapping composed with the sort permutation. Failed positions were
+        // never in `ok` and keep their empty vector.
         let mut out = vec![Vec::new(); texts.len()];
-        for (pos, vector) in ok_pos.into_iter().zip(vectors) {
-            out[pos] = vector;
+        for (j, vector) in idx.into_iter().zip(vectors) {
+            out[ok_pos[j]] = vector;
         }
         Ok(out)
     }
@@ -1163,6 +1204,145 @@ mod tests {
         assert!(
             max_cosine_gap <= 2e-7,
             "batch vs single cosine drifted {max_cosine_gap:.3e} > 2e-7 (P0 recurrence guard)"
+        );
+    }
+
+    /// High-pad-ratio PRESSURE lock on `forward_padded_batch` (slice-4
+    /// coverage restore). `embed` now length-sorts its encodings before
+    /// batching, so the old equivalence lock's worst case — a full 16-row
+    /// chunk where every row pads to a 512-token row's Smax — can no longer
+    /// arise THROUGH `embed` (the sort batches the long row with same-length
+    /// neighbors instead). The maximal-pressure masked-mean path must stay
+    /// locked regardless: this test bypasses `embed`'s sort and drives
+    /// `forward_padded_batch` DIRECTLY with 1 × 512-token text + 15 short
+    /// texts of mixed shape (empty, CJK, EN, golden-doc), the exact batch a
+    /// pre-sort embed call built, and asserts every row against
+    /// `legacy_single_embed` at the same 2e-7 bound. If masked mean ever
+    /// regresses to a padded mean, or a PAD column attends, these rows
+    /// collapse by 0.1+ and fail here exactly like the lock above.
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn forward_padded_batch_high_pad_ratio_matches_single_text() {
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
+        // Row 0: the 512-token cap text. Rows 1-15: short and varied. One
+        // full EMBED_BATCH chunk, as a pre-sort `embed` call would have
+        // received it.
+        let long = "The database file was locked by a concurrent writer and the WAL kept \
+                    growing without bound during the nightly checkpoint window\n\
+                    Every night the maintenance job backs up the whole database file and \
+                    prunes the expired query logs past retention"
+            .repeat(30);
+        let short_texts: [&str; 15] = [
+            "",
+            "hello world",
+            "数据库文件被锁死",
+            "多进程写入时数据库文件被锁死\n多个进程同时打开同一个数据库文件，写锁互相阻塞",
+            "deploy pipeline builds images 每天凌晨自动构建镜像并推送到内部仓库",
+            "The database file and its WAL kept growing without bound over months of use",
+            "Nightly maintenance pass\nBack up the database Prune the query log past retention",
+            "Login sessions expired immediately after the token rotation deploy",
+            "New contributor onboarding\nClone and build with cargo build",
+            "构建脚本把静态检查和单测分开跑，提交前必须全部通过",
+            "The license header check runs as a separate CI job before each release",
+            "Use SQLite with FTS5 as the memory store",
+            "每晚维护任务\n备份整个数据库文件 清理过期的查询日志 合并重复的记忆条目",
+            "Combine lexical and vector hits by reciprocal rank",
+            "FTS5 search crashed when the query contained SQL keywords like UNIQUE",
+        ];
+        let mut all_texts: Vec<&str> = Vec::with_capacity(1 + short_texts.len());
+        all_texts.push(&long);
+        all_texts.extend_from_slice(&short_texts);
+
+        let mut encs: Vec<tokenizers::Encoding> = Vec::with_capacity(all_texts.len());
+        for t in &all_texts {
+            encs.push(e.tokenizer.encode(*t, true).unwrap());
+        }
+        assert_eq!(
+            encs[0].get_ids().len(),
+            e.max_len,
+            "pressure precondition: row 0 must sit exactly at the truncation cap"
+        );
+        // The batch must be pad-dominated or the lock proves nothing: with
+        // the cap row at Smax and 15 short rows, ≥ 90% of all columns are PAD.
+        let batch_len = encs.len();
+        let smax = encs.iter().map(|enc| enc.get_ids().len()).max().unwrap();
+        let total_valid: usize = encs.iter().map(|enc| enc.get_ids().len()).sum();
+        let pad_ratio = 1.0 - total_valid as f64 / (batch_len * smax) as f64;
+        println!("pressure batch: {batch_len} rows, Smax {smax}, pad ratio {pad_ratio:.3}");
+        assert!(
+            pad_ratio > 0.9,
+            "the batch must be pad-dominated for this lock to mean anything, got {pad_ratio:.3}"
+        );
+
+        let refs: Vec<&tokenizers::Encoding> = encs.iter().collect();
+        let batch = e.forward_padded_batch(&refs).unwrap();
+        assert_eq!(batch.len(), batch_len);
+        let mut max_component_diff = 0f32;
+        let mut max_cosine_gap = 0f64;
+        for (i, t) in all_texts.iter().enumerate() {
+            let single = legacy_single_embed(&e, t).unwrap();
+            assert_eq!(single.len(), e.dim());
+            assert_eq!(
+                batch[i].len(),
+                e.dim(),
+                "row {i} must be a full-dim vector, not an empty failure marker"
+            );
+            // Same f64 re-normalized angle as the lock above: isolates the
+            // actual direction drift from the stored-f32 norm artifact.
+            let dot: f64 = batch[i]
+                .iter()
+                .zip(&single)
+                .map(|(x, y)| (*x as f64) * (*y as f64))
+                .sum();
+            let norm_a: f64 = batch[i]
+                .iter()
+                .map(|x| (*x as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let norm_b: f64 = single
+                .iter()
+                .map(|y| (*y as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            let cosine = dot / (norm_a * norm_b);
+            let component: f32 = batch[i]
+                .iter()
+                .zip(&single)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            max_component_diff = max_component_diff.max(component);
+            max_cosine_gap = max_cosine_gap.max((1.0 - cosine).abs());
+            println!(
+                "row {i} ({} chars): cosine {cosine:.9}, max component diff {component:.3e}",
+                t.chars().count()
+            );
+        }
+        println!(
+            "high-pad pressure lock: max component diff {max_component_diff:.3e} (≤ 2e-7), \
+             max cosine gap {max_cosine_gap:.3e}"
+        );
+        assert!(
+            max_component_diff <= 2e-7,
+            "high-pad-ratio batch diverged from single-text beyond gemm-level ulp noise \
+             (max {max_component_diff:.3e} > 2e-7): a masked-mean or attention-mask \
+             regression is back under maximal padding — the P0 recurrence guard"
+        );
+        assert!(
+            max_cosine_gap <= 2e-7,
+            "high-pad-ratio batch vs single cosine drifted {max_cosine_gap:.3e} > 2e-7 \
+             (P0 recurrence guard)"
         );
     }
 }

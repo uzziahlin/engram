@@ -2,8 +2,6 @@ use crate::config::Config;
 #[cfg(feature = "semantic")]
 use crate::retrieval::bm25::SearchResult;
 #[cfg(feature = "semantic")]
-use crate::retrieval::embedding::EMBED_BATCH;
-#[cfg(feature = "semantic")]
 use crate::storage::repository::MemoryRepository;
 #[cfg(feature = "semantic")]
 use anyhow::Result;
@@ -71,6 +69,16 @@ struct EmbedderSlot {
 
 #[cfg(feature = "semantic")]
 const RETRY_INTERVAL_SECS: i64 = 600;
+
+/// Rows per reindex block handed to `embed`. The block — not the forward —
+/// is the length-bucketing window: `embed` stable-sorts each block's
+/// encodings by token length and forwards them in `EMBED_BATCH` (16) batches,
+/// so every padded forward pads to a same-length neighborhood instead of the
+/// block's global longest row. 256 rows in flight are ~1 MB of vectors —
+/// negligible — while the sort spans nearly the whole pending set (a global
+/// sort would buy almost nothing over this).
+#[cfg(feature = "semantic")]
+const REINDEX_BLOCK: usize = 256;
 
 /// One cached vector with its memory identity: (memory_id, memory_type, vec).
 #[cfg(feature = "semantic")]
@@ -335,12 +343,18 @@ impl EmbeddingService {
     ///
     /// Rows are COLLECTED first — the skip/`dry_run` semantics run at
     /// collection time with the same report counting the old per-row loop
-    /// had — and embedded in batches of [`EMBED_BATCH`]: one padded forward
-    /// per batch instead of one forward per memory. reindex is the one path
-    /// that embeds thousands of texts in a row, and the batch=1 forward was
-    /// its structural bottleneck (v0.16.0 baseline: 38-42 rows/s). Per-row
-    /// failures (an empty vector at that position, or an upsert error) are
-    /// logged and counted as `failed`, never aborting the batch.
+    /// had — and embedded in blocks of [`REINDEX_BLOCK`]: `embed` stable-sorts
+    /// each block's encodings by token length and forwards them in
+    /// `EMBED_BATCH` batches, so every padded forward pads to a same-length
+    /// neighborhood instead of the whole block's longest row (the slice-4
+    /// reindex gain — the old 16-row batches sorted nothing and paid the S²
+    /// pad waste). reindex is the one path that embeds thousands of texts in
+    /// a row; the batch=1 forward was its structural bottleneck (v0.16.0
+    /// baseline: 38-42 rows/s). The per-position zip backfill is unchanged:
+    /// `embed` returns one vector per input position, so the
+    /// (kind, id, project) triple ↔ vector pairing holds by construction.
+    /// Per-row failures (an empty vector at that position, or an upsert
+    /// error) are logged and counted as `failed`, never aborting the block.
     #[cfg(feature = "semantic")]
     pub fn reindex(
         &self,
@@ -414,7 +428,7 @@ impl EmbeddingService {
                 pending.push(("procedural", m.id, m.project_id, text));
             }
         }
-        for chunk in pending.chunks(EMBED_BATCH) {
+        for chunk in pending.chunks(REINDEX_BLOCK) {
             let texts: Vec<&str> = chunk.iter().map(|(.., text)| text.as_str()).collect();
             match embedder.embed(&texts) {
                 Ok(vectors) => {
