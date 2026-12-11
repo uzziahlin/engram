@@ -5,6 +5,19 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.0] - 2026-12-11
+
+> macOS performance: the system Accelerate framework backend (candle's `accelerate` feature) — reindex **74-76 → 122-124 rows/s (+65%)**, fused query latency nearly halved (8.6-18.4 → 4.5-9.7 ms), zero precision loss (golden band unchanged), zero new dynamic dependencies. Plus the int8-quantization prerequisite officially falsified and archived.
+
+### Added
+- **macOS Accelerate backend** (target-specific `candle-core/accelerate` under `cfg(target_os = "macos")`): the system BLAS framework ships with the OS — zero dynamic dependencies, zero precision loss. Feature unification semantics documented at the declaration site (the target-specific section upgrades the same candle-core instance candle-transformers depends on, ONLY when the build target matches). Verified by a four-way evidence chain: `Compiling accelerate-src` build log + `otool -L` linking Accelerate.framework + `cargo tree -e features` showing the feature ONLY on darwin targets (Linux/Windows trees byte-identical to HEAD) + throughput numbers. Linux x86_64's counterpart (`mkl`) conflicts with the self-contained principle and is deliberately not enabled; aarch64-linux has no counterpart — platform asymmetry documented in README/ARCHITECTURE-adjacent docs.
+- **Measured before/after (same machine, same session)**: 1120-row reindex 66-69 → 122.6-122.8 rows/s; 10 000-row 62.1 → 110.7 rows/s; fused query medians 4.5/5.6/9.7 ms (vs 8.6-18.4). Golden band 27 cases mrr 0.9222 in [0.89, 0.93] — accelerate's zero-precision-loss confirmed. Intel mac verified too (cross-compile builds and links Accelerate).
+- **Attribution probe extended** with the accelerate口径 (compile-time backend state line: macOS = on, other platforms = N/A with reasons).
+
+### Changed
+- **int8-quantization prerequisite officially falsified and archived**: the candle 0.10.2 GGUF path measured Q8_0 at 0.23-0.35x speed (SLOWER — candle's QMatMul is a per-column vec_dot without tiling, loses to the gemm crate's optimized GEMM; "weight-streaming-bound" doesn't hold for a 384-dim model whose largest weight matrix is 2.36 MB and stays cache-resident; K-quants are disabled by the 384-dim block size; Q4_0 breaks precision at cos min 0.969). Quantization's remaining value is disk/memory 3.8x for air-gapped users only — archived in the embedding module docs, not pursued. The probe artifacts (/tmp/quant-probe methodology) and the分层 tolerance framework design notes are preserved in the round archive.
+
+
 ## [0.19.0] - 2026-12-11
 
 > Chunking (the P2-era leftover, slice 1): texts longer than the model's positional cap now store one vector per chunk instead of a truncated prefix — **66 real-library rows that were recall-invisible at their tails become retrievable** (recall@10 55→62, top3 36→58, miss 11→4 in a same-DB before/after experiment). Plus the performance-attribution correction probe (v0.18.0's "tokenize/upsert floor" attribution was a measurement error).

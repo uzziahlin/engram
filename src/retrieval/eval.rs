@@ -2896,6 +2896,16 @@ mod tests {
     /// floor. Future perf work: re-run this probe first, attribute second,
     /// optimize third.
     ///
+    /// **accelerate 口径 (2026-12-11)**: on macOS the forward pass runs
+    /// through the system Accelerate.framework (the target-specific
+    /// `candle-core/accelerate` declaration in Cargo.toml) — the probe's
+    /// off→on对照 measured reindex **32.4→58.6 rows/s (+81%)** at probe
+    /// scale with ZERO precision delta (golden band unchanged). Features
+    /// are compile-time, so one binary cannot toggle it: the printed
+    /// `accelerate backend` line reports the build's compile-time state
+    /// (macOS = on, anything else = N/A) and the reader judges the fresh
+    /// numbers against the recorded pair above.
+    ///
     /// Methodology (each line = per-row average over one
     /// `REINDEX_BLOCK`-sized slice of the scale corpus, the same short
     /// formulaic shape the v0.18 forensics measured):
@@ -3042,6 +3052,21 @@ mod tests {
         assert_eq!(report.embedded, n, "the probe block must re-embed fully");
 
         println!("── reindex attribution probe ({n} rows, model {model_id}) ──");
+        // Compile-time backend state, not a toggle: features unify at build
+        // time, so the off→on对照 is the RECORDED probe pair (32.4→58.6
+        // rows/s, see the doc above), judged against this run's fresh
+        // numbers. macOS = on by construction — the ONLY candle-core
+        // declaration this crate compiles with on macOS carries
+        // `features = ["accelerate"]` (Cargo.toml target section), and
+        // cargo features are additive, so no build of engram can silently
+        // drop it. Label ↔ Cargo.toml stay in lockstep by construction.
+        #[cfg(target_os = "macos")]
+        let accelerate_backend = "on (system Accelerate.framework via candle-core/accelerate)";
+        #[cfg(not(target_os = "macos"))]
+        let accelerate_backend = "N/A (non-macOS build: Linux x86_64's mkl \
+             counterpart conflicts with the self-contained binary, \
+             aarch64-linux has no equivalent)";
+        println!("  accelerate backend     : {accelerate_backend}");
         println!("  tokenize per-text loop : {tokenize_per_row:8.3} ms/row");
         println!("  tokenize encode_batch  : {encode_batch_per_row:8.3} ms/row");
         println!("  forward (pre-tokenized): {forward_per_row:8.3} ms/row");

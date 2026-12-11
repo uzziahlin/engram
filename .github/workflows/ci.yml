@@ -87,6 +87,12 @@ jobs:
           # installable-but-never-built target 404s for users.
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          # macOS targets link the system Accelerate.framework for the
+          # semantic feature (Cargo.toml's target-specific
+          # candle-core/accelerate declaration applies to BOTH archs — cfg
+          # target_os, not target_arch). Linux/Windows stay backend-free by
+          # design: mkl would break the self-contained binary, aarch64-linux
+          # has no candle backend.
           - os: macos-latest
             target: aarch64-apple-darwin
           # macos-13 (the last Intel runner) was retired by GitHub — jobs on it

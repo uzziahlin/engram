@@ -133,6 +133,24 @@
 //! from `embed`'s reach (one 512-token row dragging 15 short ones to Smax)
 //! stays pinned by the direct `forward_padded_batch` pressure test below —
 //! the sort would otherwise have silently retired that coverage.
+//!
+//! 2026-12 compute-backend platform asymmetry (deliberate): on macOS the
+//! forward pass runs through the system Accelerate.framework — Cargo.toml's
+//! target-specific declaration adds `candle-core/accelerate` (the framework
+//! ships with the OS, so the binary stays self-contained and there are zero
+//! dynamic dependencies). Measured off→on on the attribution probe: reindex
+//! 32.4→58.6 rows/s (+81%), short-query latency 9.17→5.31 ms, zero
+//! precision delta (the golden band is unchanged). Linux x86_64's
+//! counterpart, candle's `mkl` feature, is NOT enabled: it pulls a
+//! network-fetched, dynamically linked MKL that breaks the release binary's
+//! self-contained, offline-friendly contract; `aarch64-linux` has no
+//! candle backend at all. Linux/Windows therefore compile the exact same
+//! accelerate-free candle-core as before — `cargo tree --target ... -e
+//! features` is the check. The GGUF quantization route was measured and
+//! FALSIFIED on 2026-12-11 (probe: Q8_0 at 0.23-0.35x of base f32 speed on
+//! this model shape — candle's GGUF matmul path is unoptimized here; the
+//! 3.8x disk/memory savings only pay off in air-gapped deployments), so
+//! quantized inference is archived, not pursued.
 
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
