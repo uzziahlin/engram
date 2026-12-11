@@ -89,7 +89,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-13
+          # macos-13 (the last Intel runner) was retired by GitHub — jobs on it
+          # queue forever. Build the Intel target on the arm64 runner instead:
+          # the Apple toolchain cross-compiles x86_64-apple-darwin natively
+          # (same shape as release.yml, where it goes green in ~4 minutes).
+          - os: macos-latest
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
