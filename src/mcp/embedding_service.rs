@@ -76,9 +76,10 @@ const RETRY_INTERVAL_SECS: i64 = 600;
 /// so every padded forward pads to a same-length neighborhood instead of the
 /// block's global longest row. 256 rows in flight are ~1 MB of vectors —
 /// negligible — while the sort spans nearly the whole pending set (a global
-/// sort would buy almost nothing over this).
+/// sort would buy almost nothing over this). `pub(crate)` so the reindex
+/// attribution probe seeds exactly one block-sized slice of the scale corpus.
 #[cfg(feature = "semantic")]
-const REINDEX_BLOCK: usize = 256;
+pub(crate) const REINDEX_BLOCK: usize = 256;
 
 /// One cached vector with its memory identity: (memory_id, memory_type, vec).
 #[cfg(feature = "semantic")]
@@ -304,8 +305,19 @@ impl EmbeddingService {
         }
     }
 
-    /// Embed `text` and store the vector for `id`. No-op when the embedder is
+    /// Embed `text` and store the vectors for `id`. No-op when the embedder is
     /// absent. Failures are logged, never fatal (embedding is an enhancement).
+    ///
+    /// Chunked writes (schema v11): `chunk_text` splits a text beyond the
+    /// positional cap into sentence-aligned chunks, each embedded and stored
+    /// as its own `chunk_idx` row; a within-cap text produces exactly one
+    /// chunk — the whole text — and lands in the identical single chunk-0 row
+    /// the pre-chunking pipeline wrote (single-chunk equivalence, ≤ 2e-7).
+    /// The write is the atomic chunk-set replace ([`MemoryRepository::
+    /// replace_embedding_chunks`]): ALL chunk vectors must succeed or nothing
+    /// is written, so a re-embed never leaves a half-updated or
+    /// stale-tailed chunk set (the previous vectors survive a failure —
+    /// same failure shape the per-row upsert had).
     #[cfg(feature = "semantic")]
     pub fn index(
         &self,
@@ -316,21 +328,31 @@ impl EmbeddingService {
         text: &str,
     ) {
         if let Some(e) = self.embedder() {
-            match e.embed(&[text]) {
-                Ok(v) if !v.is_empty() => {
-                    if let Err(err) = repo.upsert_embedding(
+            let chunks = e.chunk_text(text);
+            let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+            match e.embed(&refs) {
+                // The all-or-nothing guard: embed's per-position failure
+                // contract returns an EMPTY vector for a failed chunk —
+                // writing a partial chunk set would silently drop coverage
+                // (and writing an empty vector was the pre-v11 wart here).
+                Ok(v) if v.len() == refs.len() && v.iter().all(|vec| !vec.is_empty()) => {
+                    if let Err(err) = repo.replace_embedding_chunks(
                         id,
                         memory_type,
                         project_id,
-                        &v[0],
+                        &v,
                         e.model_id(),
                         e.dim(),
                     ) {
-                        tracing::warn!("upsert_embedding failed for {id}: {err}");
+                        tracing::warn!("replace_embedding_chunks failed for {id}: {err}");
                     }
                     self.invalidate_vectors(Some(project_id));
                 }
-                Ok(_) => {}
+                Ok(_) => {
+                    tracing::warn!(
+                        "embed failed for {id}: a chunk encoded empty; previous vectors kept"
+                    );
+                }
                 Err(err) => tracing::warn!("embed failed for {id}: {err}"),
             }
         }
@@ -350,11 +372,25 @@ impl EmbeddingService {
     /// reindex gain — the old 16-row batches sorted nothing and paid the S²
     /// pad waste). reindex is the one path that embeds thousands of texts in
     /// a row; the batch=1 forward was its structural bottleneck (v0.16.0
-    /// baseline: 38-42 rows/s). The per-position zip backfill is unchanged:
-    /// `embed` returns one vector per input position, so the
-    /// (kind, id, project) triple ↔ vector pairing holds by construction.
-    /// Per-row failures (an empty vector at that position, or an upsert
-    /// error) are logged and counted as `failed`, never aborting the block.
+    /// baseline: 38-42 rows/s).
+    ///
+    /// Chunking (schema v11, slice 1): each memory's embedding text goes
+    /// through `chunk_text` at COLLECTION time, and the pending set becomes
+    /// chunk GROUPS — a within-cap memory is a 1-chunk group (identical to
+    /// the pre-chunking row), a long memory contributes each chunk as an
+    /// INDEPENDENT row into the block's flatten (chunk 独立成行进批), so the
+    /// length bucketing and the batched forwards see chunks exactly like any
+    /// other text. After the block's embed returns, each group's vectors are
+    /// reassembled position-for-position (a group is never split across
+    /// blocks — one oversized group may exceed the block size alone; embed
+    /// batches internally) and written through [`MemoryRepository::
+    /// replace_embedding_chunks`]: the atomic all-or-nothing chunk-set write
+    /// that also clears stale chunk rows when the re-embed produced fewer
+    /// chunks than before. Report counting stays per-MEMORY (a group is one
+    /// `embedded`/`failed` row — `total` counts memories, not chunks);
+    /// per-group failures (any chunk encoding empty, or an upsert error) are
+    /// logged and counted as `failed`, never aborting the block, and the
+    /// group's PREVIOUS chunk set survives (the write never happened).
     #[cfg(feature = "semantic")]
     pub fn reindex(
         &self,
@@ -380,10 +416,10 @@ impl EmbeddingService {
             dry_run,
             ..Default::default()
         };
-        // Collect (kind, id, project_id, embedding_text) for every row that
+        // Collect (kind, id, project_id, chunk_texts) for every row that
         // would be embedded: already-embedded rows count as skipped, dry_run
         // counts them as would-embed WITHOUT collecting (no embed, no write).
-        let mut pending: Vec<(&'static str, String, String, String)> = Vec::new();
+        let mut pending: Vec<(&'static str, String, String, Vec<String>)> = Vec::new();
         for m in repo.list_active_episodic(project)? {
             report.total += 1;
             if !force && already.contains(&m.id) {
@@ -391,8 +427,8 @@ impl EmbeddingService {
             } else if dry_run {
                 report.embedded += 1; // would embed
             } else {
-                let text = m.embedding_text();
-                pending.push(("episodic", m.id, m.project_id, text));
+                let chunks = embedder.chunk_text(&m.embedding_text());
+                pending.push(("episodic", m.id, m.project_id, chunks));
             }
         }
         for m in repo.list_active_decision(project)? {
@@ -402,8 +438,8 @@ impl EmbeddingService {
             } else if dry_run {
                 report.embedded += 1; // would embed
             } else {
-                let text = m.embedding_text();
-                pending.push(("decision", m.id, m.project_id, text));
+                let chunks = embedder.chunk_text(&m.embedding_text());
+                pending.push(("decision", m.id, m.project_id, chunks));
             }
         }
         for m in repo.list_active_failure(project)? {
@@ -413,8 +449,8 @@ impl EmbeddingService {
             } else if dry_run {
                 report.embedded += 1; // would embed
             } else {
-                let text = m.embedding_text();
-                pending.push(("failure", m.id, m.project_id, text));
+                let chunks = embedder.chunk_text(&m.embedding_text());
+                pending.push(("failure", m.id, m.project_id, chunks));
             }
         }
         for m in repo.list_active_procedural(project)? {
@@ -424,28 +460,46 @@ impl EmbeddingService {
             } else if dry_run {
                 report.embedded += 1; // would embed
             } else {
-                let text = m.embedding_text();
-                pending.push(("procedural", m.id, m.project_id, text));
+                let chunks = embedder.chunk_text(&m.embedding_text());
+                pending.push(("procedural", m.id, m.project_id, chunks));
             }
         }
-        for chunk in pending.chunks(REINDEX_BLOCK) {
-            let texts: Vec<&str> = chunk.iter().map(|(.., text)| text.as_str()).collect();
+        // Blocks over the FLATTENED chunk texts: groups are never split
+        // across blocks (a group larger than the block runs alone — embed
+        // batches internally, so the only cost is bucketing scope).
+        let mut bi = 0usize;
+        while bi < pending.len() {
+            let mut bj = bi;
+            let mut texts: Vec<&str> = Vec::new();
+            while bj < pending.len() {
+                let group_len = pending[bj].3.len();
+                if !texts.is_empty() && texts.len() + group_len > REINDEX_BLOCK {
+                    break;
+                }
+                texts.extend(pending[bj].3.iter().map(String::as_str));
+                bj += 1;
+            }
             match embedder.embed(&texts) {
-                Ok(vectors) => {
-                    for ((kind, id, project_id, _), vector) in chunk.iter().zip(vectors) {
-                        if vector.is_empty() {
+                Ok(vectors) if vectors.len() == texts.len() => {
+                    let mut pos = 0usize;
+                    for (kind, id, project_id, chunks) in &pending[bi..bj] {
+                        let vecs = &vectors[pos..pos + chunks.len()];
+                        pos += chunks.len();
+                        if vecs.iter().any(|v| v.is_empty()) {
                             // Per-position embed failure (tokenize, or a
                             // forward that failed even as a single text):
                             // embed() never lets one text poison its batch.
-                            tracing::warn!("reindex embed failed for {id}");
+                            // The whole GROUP stays unwritten — a partial
+                            // chunk set would silently lose coverage.
+                            tracing::warn!("reindex embed failed for {id} (a chunk encoded empty)");
                             report.failed += 1;
                             continue;
                         }
-                        match repo.upsert_embedding(
+                        match repo.replace_embedding_chunks(
                             id,
                             kind,
                             project_id,
-                            &vector,
+                            vecs,
                             embedder.model_id(),
                             embedder.dim(),
                         ) {
@@ -457,17 +511,30 @@ impl EmbeddingService {
                         }
                     }
                 }
+                Ok(_) => {
+                    // Malformed provider output (position count mismatch):
+                    // nothing can be reassembled — count every group failed
+                    // rather than writing a mispaired chunk set.
+                    for (_, id, _, _) in &pending[bi..bj] {
+                        tracing::warn!(
+                            "reindex embed failed for {id}: provider returned a \
+                             mismatched vector count"
+                        );
+                        report.failed += 1;
+                    }
+                }
                 Err(e) => {
                     // Unreachable with the current embed() contract (per-text
                     // failures come back as empty vectors), but the report
                     // must stay exact if a swapped-in provider errors
-                    // wholesale: every row of the chunk counts as failed.
-                    for (_, id, _, _) in chunk {
+                    // wholesale: every group of the block counts as failed.
+                    for (_, id, _, _) in &pending[bi..bj] {
                         tracing::warn!("reindex embed failed for {id}: {e}");
                         report.failed += 1;
                     }
                 }
             }
+            bi = bj;
         }
         if !dry_run {
             self.invalidate_vectors(None);
@@ -514,13 +581,15 @@ impl EmbeddingService {
     ///   and only a explicitly configured `SemanticConfig::cjk_bm25_arm_gate`
     ///   lowers it for CJK-heavy queries, un-empting those cases; the pure
     ///   BM25 path and unconfigured configs keep the old behavior bit-for-bit.
-    /// - **Vector-arm gate** (`min_cosine`): `top_k_cosine` results below
+    /// - **Vector-arm gate** (`min_cosine`): `top_k_max_cosine` results below
     ///   the configured cosine floor are dropped ONCE here, which covers
     ///   both consumers — the vector ARM ranking (no rank for noise) and
     ///   the vector-only MATERIALIZATION below (noise is never fetched
     ///   back into the result set). Without a floor MiniLM's noise floor
     ///   made every query "match" ~top_k documents and a zero-hit query
-    ///   return filler (round-7 P1-2).
+    ///   return filler (round-7 P1-2). Since schema v11 the floor is
+    ///   CHUNK-level: it applies to a memory's best-chunk cosine (see the
+    ///   chunked-scoring note below the arm), not to one whole-text vector.
     /// - **Vector-arm kill switch** (`SemanticConfig::disable_cjk_vector_arm`,
     ///   opt-in): a near-pure-Chinese query (ratio >=
     ///   `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`) skips the vector arm
@@ -610,10 +679,25 @@ impl EmbeddingService {
             .collect();
         // Borrow the vectors instead of cloning every one (the old path
         // duplicated the whole project's blobs per query). `cosine_ranked`
-        // keeps top_k_cosine's descending order — the vector ARM ranking,
-        // after the min_cosine floor: everything below it is dropped so the
-        // arm ranking AND the vector-only materialization below both see
+        // keeps the descending order — the vector ARM ranking, after the
+        // min_cosine floor: everything below it is dropped so the arm
+        // ranking AND the vector-only materialization below both see
         // only candidates the embedder actually vouches for.
+        //
+        // CHUNKED SCORING (schema v11): `loaded` holds one row per CHUNK of
+        // long memories, so the arm ranks by each memory's BEST chunk
+        // cosine (`top_k_max_cosine`) — a memory matches if any of its
+        // chunks matches. SEMANTIC CHANGE, documented: `min_cosine` moved
+        // from MEMORY level to CHUNK level — the floor now filters a
+        // memory's best-chunk score (any-chunk clears it → the memory
+        // enters the arm) instead of one whole-text vector's score. For
+        // every pre-chunking store (and every within-cap memory, the
+        // overwhelming majority) there is exactly one chunk-0 row and the
+        // score is bit-identical to the old whole-text cosine; the semantic
+        // only WIDENS for texts that previously lost their tail to
+        // truncation. The QUERY itself is one vector (queries are short; a
+        // >cap query degrades to its prefix exactly as it always did) —
+        // max-cosine runs query × every chunk of every memory.
         let min_cosine = self.lazy_config.min_cosine;
         let cosine_ranked = if cjk_vector_arm_skipped {
             // The skipped arm contributes no ranks and nothing to
@@ -623,7 +707,7 @@ impl EmbeddingService {
             // already pin.
             Vec::new()
         } else {
-            let mut ranked = crate::retrieval::vector::top_k_cosine(
+            let mut ranked = crate::retrieval::vector::top_k_max_cosine(
                 &query_vec,
                 loaded.iter().map(|(id, _, v)| (id.as_str(), v.as_slice())),
                 top_k,

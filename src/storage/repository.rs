@@ -5035,6 +5035,101 @@ mod tests {
     }
 
     #[test]
+    fn migrate_v11_rebuilds_embeddings_with_chunk_dimension() {
+        // Simulate a v10 DB: the OLD memory_embeddings shape (PK without
+        // chunk_idx) holding a whole-text vector for an ACTIVE memory and one
+        // for an ARCHIVED one. The rebuild must carry every row verbatim as
+        // chunk_idx = 0 — zero data transformation — and leave the table
+        // usable by the chunked write path.
+        let repo = setup_repo();
+        repo.create_episodic(&episodic_fixture("v11a", "chunk migration marker"))
+            .unwrap();
+        repo.create_episodic(&episodic_fixture("v11arch", "archived marker"))
+            .unwrap();
+        repo.archive(MemoryKind::Episodic, "v11arch", "p", 500)
+            .unwrap();
+        {
+            let conn = repo.connection().unwrap();
+            // f32 LE blob for [1.0, 2.0, 3.0].
+            conn.execute_batch(
+                "DROP TABLE memory_embeddings;
+                 CREATE TABLE memory_embeddings (
+                     memory_id   TEXT NOT NULL,
+                     memory_type TEXT NOT NULL,
+                     project_id  TEXT NOT NULL,
+                     vector      BLOB NOT NULL,
+                     model_id    TEXT NOT NULL,
+                     dim         INTEGER NOT NULL,
+                     created_at  INTEGER NOT NULL,
+                     PRIMARY KEY (memory_id, memory_type)
+                 );
+                 INSERT INTO memory_embeddings VALUES
+                     ('v11a', 'episodic', 'p', x'0000803f0000004000004040', 'minilm', 3, 1),
+                     ('v11arch', 'episodic', 'p', x'0000803f0000004000004040', 'minilm', 3, 1);
+                 PRAGMA user_version = 10;",
+            )
+            .unwrap();
+        }
+
+        repo.run_migrations().unwrap();
+        assert_eq!(repo.user_version().unwrap(), CURRENT_SCHEMA_VERSION);
+
+        // Every v10 row survives verbatim as chunk 0; the archived row stays
+        // excluded by the active-load join.
+        let loaded = repo.load_active_embeddings("p", "minilm").unwrap();
+        assert_eq!(loaded.len(), 1, "archived row must stay excluded");
+        assert_eq!(loaded[0].0, "v11a");
+        assert!((loaded[0].2[2] - 3.0).abs() < 1e-6, "vector blob untouched");
+
+        // The rebuilt table serves the chunked write path: a multi-chunk
+        // replace writes distinct chunk rows...
+        repo.replace_embedding_chunks(
+            "v11a",
+            "episodic",
+            "p",
+            &[vec![0.1, 0.2, 0.3], vec![0.4, 0.5, 0.6]],
+            "minilm",
+            3,
+        )
+        .unwrap();
+        assert_eq!(
+            repo.load_active_embeddings("p", "minilm").unwrap().len(),
+            2,
+            "one row per chunk after a 2-chunk replace"
+        );
+        // ...and a SMALLER re-embed must clear the stale tail chunk (the
+        // reason the chunk write is a delete+insert replace, not an upsert).
+        repo.replace_embedding_chunks("v11a", "episodic", "p", &[vec![1.0, 1.1, 1.2]], "minilm", 3)
+            .unwrap();
+        let rows = repo.load_active_embeddings("p", "minilm").unwrap();
+        assert_eq!(rows.len(), 1, "stale chunk row must not survive a shrink");
+        assert!((rows[0].2[1] - 1.1).abs() < 1e-6);
+
+        // The whole-text compatibility writer still lands on chunk 0.
+        repo.upsert_embedding("v11a", "episodic", "p", &[0.7, 0.8, 0.9], "minilm", 3)
+            .unwrap();
+        // Scoped: the pool is max_size(1) — a live `conn` binding here would
+        // deadlock the load_active_embeddings checkout below.
+        {
+            let conn = repo.connection().unwrap();
+            let chunk0: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM memory_embeddings \
+                     WHERE memory_id = 'v11a' AND chunk_idx = 0",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(chunk0, 1);
+        }
+        assert_eq!(
+            repo.load_active_embeddings("p", "minilm").unwrap().len(),
+            1,
+            "upsert_embedding is the single-chunk (chunk 0) writer"
+        );
+    }
+
+    #[test]
     fn list_projects_unions_all_kinds() {
         let repo = setup_repo();
         repo.create_episodic(&episodic_fixture("e1", "x")).unwrap();

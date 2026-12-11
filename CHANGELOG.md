@@ -5,6 +5,21 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.19.0] - 2026-12-11
+
+> Chunking (the P2-era leftover, slice 1): texts longer than the model's positional cap now store one vector per chunk instead of a truncated prefix — **66 real-library rows that were recall-invisible at their tails become retrievable** (recall@10 55→62, top3 36→58, miss 11→4 in a same-DB before/after experiment). Plus the performance-attribution correction probe (v0.18.0's "tokenize/upsert floor" attribution was a measurement error).
+
+### Added
+- **schema v11**: `memory_embeddings` gains the chunk dimension — primary key `(memory_id, memory_type, chunk_idx)` via a single-IMMEDIATE-transaction table rebuild (the old `(memory_id, memory_type)` key guarantees at most one row per memory, so `chunk_idx = 0` backfill cannot collide; idempotent by column probe). Fresh DDL mirror + migration test.
+- **Chunked embedding**: `EmbeddingProvider::chunk_text` (default = verbatim single chunk, so short texts keep bit-equivalent vectors — the equivalence lock passes unchanged); the BERT embedder implements **paragraph-hard-boundary greedy packing + in-paragraph sentence windows + per-chunk pre-flight verification** (a chunk never enters the tokenizer truncation, verified by empty-overflowing assertion; chunks concatenate back to the original text — gapless). The paragraph hard boundary is a measured design fix: sentence-only windows diluted short tail sections into full windows (best-chunk cosine 0.1637, below the 0.25 floor); paragraph packing restores it to 0.8362.
+- **Chunk-aware fusion**: `top_k_max_cosine` — a memory matches if ANY of its chunks matches (max over chunk cosines), first-seen stable tie-break; `min_cosine` semantics become chunk-level (documented in config; single-chunk behavior is bit-equivalent, the semantics only relax for texts that were previously truncated). BM25 full-text indexing unchanged.
+- **Golden corpus long-doc case** `longdoc-tail-recall` (≈1500-token doc, tail-section query): tail content rank 1 under chunking. Golden set 26→27 cases; MRR band re-derived 0.89-0.93 (measured 0.8975).
+- **`reindex_attribution_probe`** (`#[ignore]`, print-only): solidifies the attribution methodology — tokenize (encode_batch 2.29x vs per-row) / upsert (single-transaction 5.4x vs per-row) / forward / e2e decomposition. **Attribution correction for v0.18.0**: forward is ≈13.14 ms/row = **99% of end-to-end**; the v0.18.0 CHANGELOG claim of a "tokenize/upsert floor ≈8.4 ms/row (45%)" was a measurement error (real floor ≈0.05 ms/row, 0.3%) — a tokenize/upsert optimization slice would have been worthless, and this probe prevents re-deriving that from the wrong baseline.
+
+### Fixed
+- Real-library before/after experiment (isolated copy of the real DB, v0.18.0 vs new binary): **recall@10 55→62, top3 36→58, miss 11→4 across the 66 >2000-char episodic rows**; 828 tail-chunk vector rows landed, failed=0. (4 rows softened 1→4/7→MISS — vector-arm candidate competition, listed in the experiment notes.)
+
+
 ## [0.18.0] - 2026-12-10
 
 > Performance baseline slice 4: length-bucketed batching — the measured second lever from v0.17.0. Reindex throughput 46-52 → 74-76 rows/s (1.5-1.6x), with an honest note on where the remaining headroom lives.

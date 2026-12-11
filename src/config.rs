@@ -433,11 +433,23 @@ pub struct SemanticConfig {
     /// from real same-topic pairs — raising the floor would trade known
     /// noise leakage for dropping measured weak-true pairs. The
     /// real-model golden rank baseline (`retrieval::eval::
-    /// real_model_golden_rank_baseline`, 26 cases) shows the 0.25 floor
+    /// real_model_golden_rank_baseline`, 27 cases) shows the 0.25 floor
     /// dropping nothing: every case non-empty, the weak-lexical
     /// paraphrase/cjk cases rank 1-2. Raise it if your corpus produces
     /// noisy weak hits, lower it only if genuinely relevant memories are
     /// being dropped.
+    ///
+    /// SEMANTIC CHANGE (schema v11 chunking, 2026-12 slice 1): the floor
+    /// moved from MEMORY level to CHUNK level. Long memories store one
+    /// vector per sentence-aligned chunk and the vector arm scores a memory
+    /// by its BEST chunk (`vector::top_k_max_cosine`), so this floor now
+    /// filters the best-chunk score: a memory enters the arm when ANY of
+    /// its chunks clears the floor. Every within-cap memory (and every
+    /// pre-v11 store before a reindex) owns exactly one chunk-0 row and
+    /// scores bit-identically to the old whole-text cosine — the semantic
+    /// only widens for texts that previously lost their tail to truncation.
+    /// No recalibration was needed for the measured bands above (they are
+    /// whole-text/query-level pairs, i.e. the single-chunk subset).
     #[serde(default = "SemanticConfig::default_min_cosine")]
     pub min_cosine: f32,
     /// Language-aware override of the semantic fusion's BM25-arm gate for
@@ -488,7 +500,7 @@ pub struct SemanticConfig {
     /// `retrieval::embedding`), where disabling the arm would now LOSE
     /// recall instead of filtering noise; plus the standing real-model
     /// golden rank baseline (`retrieval::eval::
-    /// real_model_golden_rank_baseline`, 26 cases, all non-empty) as the
+    /// real_model_golden_rank_baseline`, 27 cases, all non-empty) as the
     /// permanent monitor. FLIP TRIGGER: pure-Chinese queries' fused top-k
     /// measurably degrading against the BM25-only ranking on that baseline
     /// re-opens this default (the one measured degradation so far is a

@@ -3,7 +3,7 @@
 
 use super::repository::MemoryRepository;
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{params, TransactionBehavior};
 use std::collections::HashSet;
 
 impl MemoryRepository {
@@ -39,7 +39,10 @@ impl MemoryRepository {
             .collect()
     }
 
-    /// Insert or replace the embedding for a memory (keyed by memory_id+type).
+    /// Insert or replace the embedding for a memory (keyed by memory_id+type,
+    /// chunk 0). The whole-text write path before v11; chunked writes go
+    /// through [`Self::replace_embedding_chunks`], which also clears stale
+    /// chunk rows when a re-embed produces fewer chunks than before.
     pub fn upsert_embedding(
         &self,
         memory_id: &str,
@@ -51,12 +54,66 @@ impl MemoryRepository {
     ) -> Result<()> {
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO memory_embeddings (memory_id, memory_type, project_id, vector, model_id, dim, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6, strftime('%s','now'))
-             ON CONFLICT(memory_id, memory_type) DO UPDATE SET
+            "INSERT INTO memory_embeddings (memory_id, memory_type, chunk_idx, project_id, vector, model_id, dim, created_at)
+             VALUES (?1,?2,0,?3,?4,?5,?6, strftime('%s','now'))
+             ON CONFLICT(memory_id, memory_type, chunk_idx) DO UPDATE SET
                vector=excluded.vector, model_id=excluded.model_id, dim=excluded.dim, project_id=excluded.project_id",
-            params![memory_id, memory_type, project_id, Self::vec_to_blob(vector), model_id, dim as i64],
+            params![
+                memory_id,
+                memory_type,
+                project_id,
+                Self::vec_to_blob(vector),
+                model_id,
+                dim as i64
+            ],
         )?;
+        Ok(())
+    }
+
+    /// Replace the FULL chunk set of a memory: delete every existing row for
+    /// (memory_id, memory_type) — whatever chunk count a previous embed
+    /// produced — then insert one row per vector, in order (chunk_idx = row
+    /// position). The atomic all-or-nothing write shape chunking needs: a
+    /// re-embedded memory whose new text splits into FEWER chunks than the
+    /// old one must not leave the tail chunks' stale vectors behind, and a
+    /// failed embed never reaches here, so the old complete set survives.
+    /// Single-vector writes produce the identical end state the old
+    /// `upsert_embedding` did (one chunk-0 row) — delete+insert in one
+    /// transaction instead of an ON CONFLICT update, same bytes.
+    pub fn replace_embedding_chunks(
+        &self,
+        memory_id: &str,
+        memory_type: &str,
+        project_id: &str,
+        vectors: &[Vec<f32>],
+        model_id: &str,
+        dim: usize,
+    ) -> Result<()> {
+        let mut conn = self.conn()?;
+        // IMMEDIATE: first statement is a write; an up-front write lock plays
+        // better with busy_timeout under concurrent writers (same discipline
+        // as the migrations).
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM memory_embeddings WHERE memory_id = ?1 AND memory_type = ?2",
+            params![memory_id, memory_type],
+        )?;
+        for (chunk_idx, vector) in vectors.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO memory_embeddings (memory_id, memory_type, chunk_idx, project_id, vector, model_id, dim, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7, strftime('%s','now'))",
+                params![
+                    memory_id,
+                    memory_type,
+                    chunk_idx as i64,
+                    project_id,
+                    Self::vec_to_blob(vector),
+                    model_id,
+                    dim as i64
+                ],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -70,9 +127,14 @@ impl MemoryRepository {
         Ok(())
     }
 
-    /// Load (memory_id, vector) for ACTIVE (archived_at IS NULL) memories of
-    /// `project_id` matching `model_id`. Joins each memory table so archived
-    /// rows and stale-model vectors are excluded.
+    /// Load (memory_id, vector) rows for ACTIVE (archived_at IS NULL)
+    /// memories of `project_id` matching `model_id`. Since v11 a memory
+    /// longer than the positional cap owns ONE ROW PER CHUNK — the same id
+    /// appears once per chunk, ordered `memory_id, chunk_idx`; chunk-aware
+    /// consumers (`fuse`'s max-cosine reduce) rely on that shape, and the
+    /// explicit ORDER BY makes it deterministic rather than rowid-luck.
+    /// Joins each memory table so archived rows and stale-model vectors are
+    /// excluded.
     pub fn load_active_embeddings(
         &self,
         project_id: &str,
@@ -90,7 +152,8 @@ impl MemoryRepository {
                 "SELECT e.memory_id, e.vector FROM memory_embeddings e
                  JOIN {table} m ON e.memory_id = m.id
                  WHERE (?1 = '*' OR e.project_id = ?1) AND e.model_id = ?2 AND e.memory_type = ?3
-                   AND m.archived_at IS NULL"
+                   AND m.archived_at IS NULL
+                 ORDER BY e.memory_id, e.chunk_idx"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params![project_id, model_id, ty], |row| {

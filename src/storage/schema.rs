@@ -17,7 +17,7 @@ use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 /// Bump this whenever a new migration is appended to
 /// [`MemoryRepository::migrations`], and mirror any new column into the
 /// CREATE statements so fresh DBs really do start complete.
-pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 10;
+pub(crate) const CURRENT_SCHEMA_VERSION: i32 = 11;
 
 /// DDL for the unified FTS5 index over all four memory kinds. Shared by
 /// `initialize_schema` (fresh DBs), the v9 migration, and `rebuild_fts` so
@@ -302,16 +302,41 @@ impl MemoryRepository {
         }
 
         // Semantic retrieval vector store (populated only when `semantic` is enabled).
+        //
+        // v11 chunk dimension: one row per (memory, chunk) instead of one row
+        // per memory. Texts longer than the model's positional cap are split
+        // into sentence-aligned chunks (see `retrieval::embedding`'s
+        // `chunk_text`); each chunk gets its own vector and the fuse side
+        // scores a memory by its BEST chunk (max cosine). Design choice, two
+        // candidate shapes weighed:
+        // - (a) THIS: extend the existing table's primary key with
+        //   `chunk_idx` — one table, the read path (`load_active_embeddings`)
+        //   keeps its single SQL and simply returns one row per chunk, the
+        //   delete hooks (CRUD macro, GC) keep their `DELETE WHERE memory_id`
+        //   (chunks have no lifecycle apart from their memory), and the
+        //   migration face is a one-time table rebuild (SQLite cannot ALTER
+        //   a primary key). Existing whole-text vectors migrate verbatim as
+        //   `chunk_idx = 0`.
+        // - (b) a separate chunk table — rejected: every reader gains a
+        //   second table (UNION in the vector-cache load), the delete/GC
+        //   hooks and the cache invalidation must chase a second table, and
+        //   the v11 migration would still have to move rows between tables.
+        //   Larger migration face AND worse query patterns for the same
+        //   semantics.
+        //
+        // `DEFAULT 0` keeps any hand-written old-shape INSERT working
+        // (chunk 0 = the whole text), matching the migration's backfill.
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS memory_embeddings (
                 memory_id   TEXT NOT NULL,
                 memory_type TEXT NOT NULL,
+                chunk_idx   INTEGER NOT NULL DEFAULT 0,
                 project_id  TEXT NOT NULL,
                 vector      BLOB NOT NULL,
                 model_id    TEXT NOT NULL,
                 dim         INTEGER NOT NULL,
                 created_at  INTEGER NOT NULL,
-                PRIMARY KEY (memory_id, memory_type)
+                PRIMARY KEY (memory_id, memory_type, chunk_idx)
             );
             CREATE INDEX IF NOT EXISTS idx_embeddings_project_model
                 ON memory_embeddings(project_id, model_id);",
@@ -1022,7 +1047,7 @@ impl MemoryRepository {
     /// `CURRENT_SCHEMA_VERSION`; the FTS rebuild only fires when the `tags`
     /// column is actually missing.
     fn migrations() -> &'static [(i32, MigrationFn)] {
-        static REG: [(i32, MigrationFn); 9] = [
+        static REG: [(i32, MigrationFn); 10] = [
             (2, MemoryRepository::migrate_v2_fts_rowid),
             (3, MemoryRepository::migrate_v3_reflection_rearm),
             (4, MemoryRepository::migrate_v4_decision_importance),
@@ -1032,8 +1057,67 @@ impl MemoryRepository {
             (8, MemoryRepository::migrate_v8_memory_feedback),
             (9, MemoryRepository::migrate_v9_unified_fts),
             (10, MemoryRepository::migrate_v10_content_hash),
+            (11, MemoryRepository::migrate_v11_embedding_chunks),
         ];
         &REG
+    }
+
+    /// v11 — `memory_embeddings` gains the chunk dimension: the primary key
+    /// becomes `(memory_id, memory_type, chunk_idx)` so a memory longer than
+    /// the model's positional cap stores one vector per chunk (see the fresh
+    /// DDL above for the table-shape rationale, and `retrieval::embedding`'s
+    /// `chunk_text` for the splitting). Backfill semantics: every EXISTING
+    /// vector row was a whole-text vector — it migrates verbatim as
+    /// `chunk_idx = 0`, i.e. pre-v11 stores keep working with zero data
+    /// transformation beyond the row copy; a later `reindex` re-embeds long
+    /// texts into multiple chunks at its own pace (short texts re-embed into
+    /// the same single chunk-0 row they already had).
+    ///
+    /// Implementation is a table REBUILD, not an ALTER: SQLite cannot change
+    /// a primary key in place. Copy → drop → rename inside ONE IMMEDIATE
+    /// transaction, then recreate the project/model index. Idempotent: probes
+    /// for `chunk_idx` before touching anything, so re-runs and fresh
+    /// current-version tables (which already have the column from
+    /// `initialize_schema`) are no-ops. The rebuild is data-preserving by
+    /// construction: the old primary key `(memory_id, memory_type)` guarantees
+    /// at most one row per memory, so `chunk_idx = 0` cannot collide in the
+    /// new table.
+    fn migrate_v11_embedding_chunks(&self) -> Result<()> {
+        let mut conn = self.conn()?;
+        let has_col = conn
+            .prepare("SELECT chunk_idx FROM memory_embeddings LIMIT 0")
+            .is_ok();
+        if has_col {
+            return Ok(());
+        }
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE memory_embeddings_v11 (
+                memory_id   TEXT NOT NULL,
+                memory_type TEXT NOT NULL,
+                chunk_idx   INTEGER NOT NULL DEFAULT 0,
+                project_id  TEXT NOT NULL,
+                vector      BLOB NOT NULL,
+                model_id    TEXT NOT NULL,
+                dim         INTEGER NOT NULL,
+                created_at  INTEGER NOT NULL,
+                PRIMARY KEY (memory_id, memory_type, chunk_idx)
+            );
+            INSERT INTO memory_embeddings_v11
+                (memory_id, memory_type, chunk_idx, project_id, vector, model_id, dim, created_at)
+            SELECT memory_id, memory_type, 0, project_id, vector, model_id, dim, created_at
+                FROM memory_embeddings;
+            DROP TABLE memory_embeddings;
+            ALTER TABLE memory_embeddings_v11 RENAME TO memory_embeddings;
+            CREATE INDEX IF NOT EXISTS idx_embeddings_project_model
+                ON memory_embeddings(project_id, model_id);",
+        )?;
+        tx.commit()?;
+        tracing::info!(
+            "migration v11: memory_embeddings gained the chunk dimension \
+             (existing vectors preserved as chunk_idx = 0)"
+        );
+        Ok(())
     }
 
     /// v10 — `content_hash` columns + partial unique indexes: write-time dedup

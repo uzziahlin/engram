@@ -244,6 +244,23 @@ pub fn golden_cases() -> Vec<GoldenCase> {
             "每天晚上自动备份数据 nightly checkpoint WAL",
             &["p-nightly"],
         ),
+        // ── Long-doc tail case (schema v11 chunking): the query targets the
+        // TAIL section of a >512-token memory. Under the pre-v11 truncation
+        // the tail had NO vector at all (the stored vector was the first-512-
+        // token prefix, bit-identical to the whole text's encode); with
+        // chunking the tail is its own `chunk_idx` row. BM25 recalls the tail
+        // through FTS either way (FTS indexes the full text), so this case
+        // keeps the pure-BM25 baseline honest — the semantic-arm contract it
+        // exists for is pinned by real_model_golden_rank_baseline: the
+        // reindex must store ≥2 chunk rows for e-longdoc-tls (truncation
+        // stores exactly one prefix vector) and the tail query's best-chunk
+        // cosine must clear the min_cosine floor (the arm can vouch for the
+        // tail on its own).
+        case(
+            "longdoc-tail-recall",
+            "TLS certificate rotation automation",
+            &["e-longdoc-tls"],
+        ),
         // ── Global case: project_id="*" must surface hits from BOTH corpus
         // projects (measured order) with each hit carrying its owning
         // project (asserted in global_search_hits_carry_owner_project).
@@ -256,6 +273,58 @@ pub fn golden_cases() -> Vec<GoldenCase> {
         },
     ]
 }
+
+/// Body of the long-doc corpus row (`e-longdoc-tls`, schema v11's chunking
+/// case): a realistic ops-runbook text comfortably past the model's 512-token
+/// positional cap (≈ 800 tokens), with steady-state filler sections and the
+/// ONE distinctive tail topic (TLS certificate rotation) the
+/// `longdoc-tail-recall` golden query targets. Every line ends in a sentence
+/// terminator or newline, so `chunk_text`'s sentence-boundary snapping can
+/// align chunk edges with the section structure.
+pub(crate) const LONGDOC_CONTENT: &str = "\
+Steady-state notes from the quarterly ingest-fleet assessment. Everything below reflects the fleet as it ran during the last quiet month.
+
+Ingest workers pull each batch from the queue and acknowledge it only after the idempotency key is durably recorded, so a retry after a crash replays the same batch without duplicating events.
+Retry storms stay bounded by the jittered backoff schedule; a worker that exhausts its attempts parks the batch in the dead-letter queue with the original payload attached for triage.
+Queue lag pages when the oldest pending batch exceeds five minutes, and the runbook response is to shed low-priority topics first rather than widening the worker pool blindly.
+Backpressure propagates from the sink consumers upward: when a sink slows, its partition fills and the dispatcher stops scheduling that partition instead of buffering unbounded.
+Every worker publishes a heartbeat with its current batch offset; the fleet dashboard treats a missing heartbeat for three intervals as an implicit outage and marks the shard degraded.
+Schema drift between producers and the ingest contract fails the batch validation gate before the queue, so a bad producer cannot poison downstream state.
+The fleet configuration is regenerated from the template repository every deploy; hand-edits on the nodes are reverted by the config agent within one polling interval.
+Observability section: each pipeline stage exports per-batch counters and stage-latency histograms tagged by shard, so a regression is attributable to a specific stage and shard without cross-tagging ambiguity.
+The golden dashboard tracks end-to-end delivery latency from producer ack to sink commit; its p99 stayed under 900 milliseconds across the assessment window.
+Alert thresholds were re-derived from the quiet-month percentiles rather than copy-carried from the previous quarter, which retired two pages that had fired only on benign weekend dips.
+On-call handoffs include the current dead-letter depth and the oldest parked batch id; a handoff without those two numbers is considered incomplete.
+The tracing sampler keeps one in ten thousand requests fully traced; sample selection is deterministic on the request id so a replayed trace reconstructs the same path.
+Capacity section: the fleet ran at forty percent of its provisioned throughput during the assessment window, leaving headroom for the seasonal spike without an emergency scale-out.
+Worker pools are sized against the measured per-batch processing cost, not the provisioned core count; the difference matters when a slow sink inflates the effective batch time.
+Disk headroom on the buffer nodes stayed above sixty percent; the compaction cadence reclaims enough space that no buffer node entered the low-water alert band.
+Network saturation was observed only during the weekly snapshot window; snapshot traffic is now rate-limited to keep it off the interactive-latency budget.
+Failures section: two worker restarts occurred during the window, both caused by the kernel scheduler bug already tracked upstream; neither produced data loss because the batch ack contract held.
+One dead-letter spike traced to a producer emitting malformed envelopes; the fix landed on the producer side and the parked batches were replayed after the schema hotfix.
+The pager stayed quiet outside business hours for the whole month, which the team treats as the signal that the alert re-derivation succeeded.
+Runbook hygiene: every page that fired has a runbook entry; entries missing a decision step were rewritten during the assessment rather than queued for later.
+Drills section: the quarterly failover drill ran against a shadow cluster; the switchover took four minutes and the runbook's ordering assumptions held without edits.
+The drill exposed one gap: the shadow cluster's queue backlog was not drained before the switchover, so the drill replayed a small tail of batches idempotently, which is acceptable and now documented.
+Certificate and secrets handling for the fleet follows the platform defaults; node credentials are short-lived and re-issued on every boot, so a leaked boot credential has a minutes-long blast radius.
+Fleet nodes sync their clocks against the internal stratum servers; clock skew alerts fire at fifty milliseconds because the batch ordering assumptions depend on it.
+The snapshot restore path was exercised once this quarter; restore time measured under the runbook's thirty-minute objective with the buffer nodes warming from the same snapshot.
+Vendor image updates roll through the canary ring first and soak for two days; the rollouts section of the tracker records the soak evidence before the fleet ring proceeds.
+Cost section: the fleet's per-event cost stayed flat month over month; the dominant line item remains the buffer node storage, which the compaction cadence keeps within its budget band.
+The report generator for the fleet assessment reads the same per-shard counters the dashboards use, so assessment numbers and dashboard numbers cannot drift apart.
+Assessors of future quarterly notes should keep the section ordering stable; the diff-based audit tooling assumes the section headers remain in place.
+Historical deep dives live in the appendix archive; nothing in this steady-state note should duplicate appendix content, it should only link it.
+Appendix links were re-pointed after the docs migration, and every link in this note resolves under the current docs tree.
+The fleet's audit log retention follows the platform policy; audit queries from the assessment were answered from the retained window without requesting exceptions.
+Nothing in this note changes the batch contract; producers integrating against the ingest interface should rely on the contract document, not these notes.
+Quarterly notes are append-only between assessments; corrections arrive as a new dated entry rather than an in-place rewrite of a published section.
+Operator feedback on this note's structure goes through the runbook assessment rotation, which owns the section template.
+
+Section 9: TLS certificate rotation automation.
+The certificate rotation job renews the edge TLS certificates seven days before expiry, writes the renewed pem file to the secret store, and restarts the proxy listeners without dropping connections.
+Rotation alerts fire when the certificate check job cannot reach the ACME endpoint twice in a row, so an operator can renew manually before anything expires.
+Every renewal event lands in the audit stream with the serial number of the renewed certificate, which is what the quarterly compliance export reads.
+";
 
 /// Seed the golden corpus into `repo`. Ids are fixed (`f-*`/`d-*`/`p-*`/`e-*`)
 /// so golden cases can name them; timestamps are `now - age_days*86400` so the
@@ -747,6 +816,29 @@ pub fn seed_corpus(repo: &MemoryRepository, now: i64) -> Result<()> {
             created_at: ts(13),
             updated_at: ts(13),
         },
+        EpisodicMemory {
+            // The long-doc row (>512 tokens): steady-state ingest-fleet ops
+            // notes whose TAIL section (Section 9) carries the one
+            // distinctive topic — TLS certificate rotation — that the
+            // longdoc-tail-recall query targets. Vocabulary is deliberately
+            // disjoint from every other golden query (no release/review/
+            // backup/WAL/cache words; the proxy "restarts", it does not
+            // "reload"), so the case measures tail recall without cross-case
+            // pollution. Body length ≈ 1500 tokens: `chunk_text` packs the
+            // steady-state paragraphs into 3 windows and the tail lands in its
+            // OWN chunk_idx row (blank-line paragraph edges, measured).
+            id: "e-longdoc-tls".into(),
+            project_id: EVAL_PROJECT.into(),
+            session_id: "s-ops".into(),
+            summary: "Ingest fleet steady-state ops notes".into(),
+            content: LONGDOC_CONTENT.into(),
+            files_touched: vec![],
+            related_commits: vec![],
+            importance: 0.5,
+            tags: vec!["ops".into(), "ingest".into()],
+            created_at: ts(14),
+            updated_at: ts(14),
+        },
     ];
 
     for m in &failures {
@@ -1044,9 +1136,10 @@ mod tests {
         let repo = MemoryRepository::new_in_memory().unwrap();
         repo.initialize_schema().unwrap();
         seed_corpus(&repo, 1_700_000_000).unwrap();
-        // 7 failures + 7 decisions + 7 procedures + 7 episodic = 28 rows
+        // 7 failures + 7 decisions + 7 procedures + 8 episodic = 29 rows
         // (batch 4 added the graph-linked trio, the Chinese pair, and the
-        // alt-project episodic). Corpus size matters beyond variety: SQLite's
+        // alt-project episodic; the chunking slice added the long-doc row
+        // e-longdoc-tls). Corpus size matters beyond variety: SQLite's
         // bm25 IDF has no +1 smoothing — any term present in >=50% of a
         // table's rows scores ~0 — so a 2-3 row table zeroes most of its own
         // vocabulary.
@@ -1057,6 +1150,13 @@ mod tests {
         assert_eq!(
             repo.list_recent_decisions(EVAL_PROJECT, 50).unwrap().len(),
             7
+        );
+        // Episodic arrays: 7 pre-existing rows (6 EVAL_PROJECT + the
+        // alt-project twin) + the long-doc row = 8 across projects.
+        assert_eq!(
+            repo.list_active_episodic(None).unwrap().len(),
+            8,
+            "the long-doc row raised the episodic count"
         );
         assert_eq!(
             repo.list_projects().unwrap(),
@@ -2474,6 +2574,12 @@ mod tests {
 
     // ─── P2 recalibration: real-model golden rank baseline ───────────────
 
+    /// The long-doc tail query, verbatim the `longdoc-tail-recall` golden
+    /// case's query. Shared by the real-model baseline's chunk probe (the
+    /// query vector is embedded before the embedder moves into the provider).
+    #[cfg(feature = "semantic")]
+    const LONGDOC_TAIL_QUERY: &str = "TLS certificate rotation automation";
+
     /// The golden set ranked by the REAL multilingual embedder through the
     /// REAL pipeline (swap + reindex — the exact state a deployment reaches
     /// after `engram reindex`), replacing the stub: the standing evidence
@@ -2512,7 +2618,7 @@ mod tests {
     /// `fusion::CJK_VECTOR_ARM_DISABLE_RATIO`'s doc). A future model bump
     /// is judged against THIS table.
     ///
-    /// MRR record table (real model, 26 cases, this machine):
+    /// MRR record table (real model, 27 cases, this machine):
     /// - **0.9192 AND 0.8936, BOTH observed 2026-12-10 on the SAME
     ///   machine** — 0.9192 under the single-test filtered context (`cargo
     ///   test --lib --features semantic -- --ignored
@@ -2527,9 +2633,9 @@ mod tests {
     ///   most likely rode an execution context that happened to be stable;
     ///   **the digit-for-digit monitoring era ENDS as of 2026-12-10** —
     ///   monitoring is now this loose class-assertion BAND (≤2 / ≤3 below)
-    ///   plus the AGGREGATE metric range **mrr 0.89-0.92** (observed
-    ///   0.8936 / 0.9192; ndcg 0.9083, hit@3 0.9231 identical in both
-    ///   contexts);
+    ///   plus the AGGREGATE metric range **mrr 0.89-0.93** (observed
+    ///   0.8936 / 0.9192 on the 26-case set; ndcg 0.9083, hit@3 0.9231
+    ///   identical in both contexts);
     /// - the context delta is exactly ONE boundary case:
     ///   cjk-paraphrase-backup («每天晚上自动备份数据») primary 1→3
     ///   (ΔMRR = (1−1/3)/26 = 0.0256; hit@3 unchanged — the case still
@@ -2537,18 +2643,33 @@ mod tests {
     ///   every other case keeps its contract; BOTH context metrics pass
     ///   the repinned assertions. Opening conditions unchanged: this case
     ///   sliding beyond rank 3 — or ANY other case losing its rank
-    ///   contract, or mrr leaving 0.89-0.92 — reopens the investigation
+    ///   contract, or mrr leaving 0.89-0.93 — reopens the investigation
     ///   and re-derives the bands.
+    /// - **Case-set change (2026-12-11, chunking slice 1): 26 → 27 cases** —
+    ///   longdoc-tail-recall joins (schema v11's chunking case: the tail
+    ///   section of a >512-token memory, recallable via BM25 either way; the
+    ///   semantic-arm contract is the chunk probe below). The two historical
+    ///   aggregate values were 26-case numbers; re-expressed on 27 cases
+    ///   with the new case at rank 1 they re-derive to ≈ 0.9222 / 0.8975, so
+    ///   the monitoring band widened 0.92 → 0.93 on the upper edge ONLY
+    ///   (the lower edge 0.89 already covered 0.8975). The 26-case records
+    ///   above stay verbatim — they measured the 26-case set.
     #[cfg(feature = "semantic")]
     #[test]
     #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
     fn real_model_golden_rank_baseline() {
+        use crate::retrieval::embedding::EmbeddingProvider;
+
         let config = crate::config::SemanticConfig::default();
         let dir = crate::mcp::embedding_service::model_dir(&config);
         crate::retrieval::embedding::ensure_model(&config.model_id, &dir).unwrap();
         let embedder =
             crate::retrieval::embedding::CandleBertEmbedder::from_local(&dir, &config.model_id)
                 .unwrap();
+        // Chunked-tail probe vector (schema v11): embed the long-doc tail
+        // query BEFORE the embedder moves into the provider, so the
+        // best-chunk assertion below needs no second model load.
+        let longdoc_query_vec = embedder.embed(&[LONGDOC_TAIL_QUERY]).unwrap().remove(0);
         let mut provider = harness(crate::config::Config::default()).unwrap();
         provider.swap_embedder_for_test(Box::new(embedder));
         provider.reindex_embeddings(None, false, false).unwrap();
@@ -2679,6 +2800,67 @@ mod tests {
             wal_case.primary_rank,
             wal_case.ranked
         );
+
+        // ── Chunked long-doc tail recall (schema v11, the
+        // longdoc-tail-recall case's semantic-arm contract). Two facts
+        // together, either of which a truncation-era store FAILS:
+        // 1. the reindex stored ≥2 chunk rows for e-longdoc-tls — under
+        //    pre-v11 truncation a >512-token text stores exactly ONE prefix
+        //    vector (the stored bytes are the whole text's truncated encode);
+        // 2. the tail query's BEST-chunk cosine clears the 0.25 min_cosine
+        //    floor — under truncation the only vector was the prefix, the
+        //    tail topic sat in the doc-level unrelated band against it, and
+        //    the vector arm could not vouch for the tail at all (BM25 still
+        //    recalled it through FTS; the arm's ability to carry tail
+        //    content ALONE is what chunking restores).
+        let loaded = provider
+            .repo_for_test()
+            .load_active_embeddings(EVAL_PROJECT, &config.model_id)
+            .unwrap();
+        let longdoc_chunks: Vec<&Vec<f32>> = loaded
+            .iter()
+            .filter(|(id, _, _)| id == "e-longdoc-tls")
+            .map(|(_, _, v)| v)
+            .collect();
+        assert!(
+            longdoc_chunks.len() >= 2,
+            "the reindex must chunk the >512-token long-doc row into ≥2 vector rows \
+             (truncation would store exactly one prefix vector), got {}",
+            longdoc_chunks.len()
+        );
+        let best_chunk = longdoc_chunks
+            .iter()
+            .map(|v| {
+                v.iter()
+                    .zip(&longdoc_query_vec)
+                    .map(|(x, y)| x * y)
+                    .sum::<f32>()
+            })
+            .fold(f32::MIN, f32::max);
+        println!(
+            "longdoc tail probe: {} chunk rows, best-chunk cosine {best_chunk:.4} \
+             (min_cosine floor 0.25)",
+            longdoc_chunks.len()
+        );
+        assert!(
+            best_chunk >= 0.25,
+            "the tail query's best-chunk cosine ({best_chunk:.4}) must clear the 0.25 \
+             min_cosine floor — the vector arm must be able to vouch for the long doc's \
+             tail on its own (under truncation only the prefix vector existed)"
+        );
+        let longdoc_case = report
+            .cases
+            .iter()
+            .find(|c| c.case_id == "longdoc-tail-recall")
+            .unwrap_or_else(|| panic!("case longdoc-tail-recall missing from the report"));
+        assert!(
+            longdoc_case.primary_rank.is_some_and(|r| r <= 3),
+            "longdoc-tail-recall must surface its tail-section target in the top-3 under \
+             the real model (measured {:?}, top5={:?}) — chunked tail content lost its \
+             recall",
+            longdoc_case.primary_rank,
+            longdoc_case.ranked
+        );
         for c in &report.cases {
             assert!(
                 !c.ranked.is_empty(),
@@ -2696,5 +2878,182 @@ mod tests {
                 c.ranked
             );
         }
+    }
+
+    // ─── Reindex attribution probe (v0.18.0 release forensics) ──────────
+
+    /// The reindex attribution probe — v0.18.0's release-forensics
+    /// methodology re-runnable as a measurement tool. PRINT ONLY, no
+    /// thresholds (measurement-tool convention): its job is to attribute
+    /// the non-forward floor BEFORE a performance slice is scoped, not to
+    /// gate anything.
+    ///
+    /// **2026-12-12 measured baseline this probe re-derives** (v0.18.0
+    /// release forensics, 1120-row scale corpus): **forward 13.14 ms/row
+    /// (≈99%)**, all non-forward components TOGETHER **0.05 ms/row
+    /// (≈0.3%)** — the reindex throughput ceiling is the forward pass;
+    /// any tokenize/upsert/collect optimization is bounded by that 0.3%
+    /// floor. Future perf work: re-run this probe first, attribute second,
+    /// optimize third.
+    ///
+    /// Methodology (each line = per-row average over one
+    /// `REINDEX_BLOCK`-sized slice of the scale corpus, the same short
+    /// formulaic shape the v0.18 forensics measured):
+    /// - `tokenize per-text` — the per-text `encode` loop `embed` Phase 1
+    ///   actually runs;
+    /// - `tokenize encode_batch` — the tokenizer's native batch API, the
+    ///   对照 that decides whether a Phase-1 rework is worth anything;
+    /// - `forward` — `forward_with_batch_retry` over the PRE-tokenized
+    ///   encodings in embed()'s own length-sorted shape: the direct forward
+    ///   cost, isolated rather than re-derived by subtraction;
+    /// - `embed e2e` — the whole `embed` call (tokenize + sort + forward +
+    ///   pool), the denominator the forward share is expressed against;
+    /// - `upsert per-row` — per-memory writes, each its own implicit
+    ///   transaction (the pre-v11 reindex write shape);
+    /// - `upsert single-tx` — the same writes inside ONE explicit
+    ///   transaction, the 对照 that isolates the SQLite commit cadence;
+    /// - `reindex e2e` — the real `reindex_embeddings` over the same block
+    ///   (chunk collection + embed + chunk-set writes), rows/s from the
+    ///   report.
+    #[cfg(feature = "semantic")]
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn reindex_attribution_probe() {
+        use crate::retrieval::embedding::{CandleBertEmbedder, EmbeddingProvider};
+        use std::time::Instant;
+        use tokenizers::Tokenizer;
+
+        let config = crate::config::SemanticConfig::default();
+        let dir = crate::mcp::embedding_service::model_dir(&config);
+        crate::retrieval::embedding::ensure_model(&config.model_id, &dir).unwrap();
+        let embedder = CandleBertEmbedder::from_local(&dir, &config.model_id).unwrap();
+
+        // One REINDEX_BLOCK-sized slice of the scale corpus: the
+        // forensic-corpus shape (short formulaic rows, 4 kinds).
+        let repo = MemoryRepository::new_in_memory().unwrap();
+        repo.initialize_schema().unwrap();
+        seed_scale_corpus(&repo, crate::mcp::embedding_service::REINDEX_BLOCK);
+        let mut rows: Vec<(String, &'static str, String)> = Vec::new();
+        for m in repo.list_active_episodic(None).unwrap() {
+            rows.push((m.id.clone(), "episodic", m.embedding_text()));
+        }
+        for m in repo.list_active_decision(None).unwrap() {
+            rows.push((m.id.clone(), "decision", m.embedding_text()));
+        }
+        for m in repo.list_active_failure(None).unwrap() {
+            rows.push((m.id.clone(), "failure", m.embedding_text()));
+        }
+        for m in repo.list_active_procedural(None).unwrap() {
+            rows.push((m.id.clone(), "procedural", m.embedding_text()));
+        }
+        assert_eq!(rows.len(), crate::mcp::embedding_service::REINDEX_BLOCK);
+        let texts: Vec<&str> = rows.iter().map(|(.., t)| t.as_str()).collect();
+        let n = texts.len();
+
+        // Separate tokenizer instance over the SAME tokenizer.json — the
+        // embedder's own tokenizer is private and the probe only needs the
+        // per-row cost of identical encodes.
+        let probe_tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+
+        // 1. tokenize per-text (embed Phase 1's actual shape).
+        let t0 = Instant::now();
+        let mut encs: Vec<tokenizers::Encoding> = Vec::with_capacity(n);
+        for t in &texts {
+            encs.push(probe_tok.encode(*t, true).unwrap());
+        }
+        let tokenize_per_row = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+
+        // 2. tokenize encode_batch (the对照).
+        let t0 = Instant::now();
+        let batch_encs = probe_tok.encode_batch(texts.clone(), true).unwrap();
+        let encode_batch_per_row = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        assert_eq!(batch_encs.len(), n);
+
+        // 3. forward, pre-tokenized, embed()'s length-sorted batch shape.
+        let mut sorted: Vec<&tokenizers::Encoding> = encs.iter().collect();
+        sorted.sort_by_key(|a| a.get_ids().len());
+        let t0 = Instant::now();
+        let fw = embedder.forward_with_batch_retry(&sorted).unwrap();
+        let forward_per_row = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        assert!(
+            fw.iter().all(|v| !v.is_empty()),
+            "probe forward must succeed"
+        );
+
+        // 4. embed e2e (tokenize + sort + forward + pool).
+        let t0 = Instant::now();
+        let vectors = embedder.embed(&texts).unwrap();
+        let embed_per_row = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        assert_eq!(vectors.len(), n);
+
+        // 5. upsert per-row (pre-v11 reindex write shape: per-memory writes,
+        // each its own implicit transaction). Blob-size-faithful stand-ins:
+        // dim × 4 bytes, matching real vectors' write cost.
+        let dim = embedder.dim();
+        let model_id = embedder.model_id().to_string();
+        let stand_in: Vec<f32> = vec![0.5; dim];
+        let t0 = Instant::now();
+        for (id, ty, _) in &rows {
+            repo.upsert_embedding(id, ty, "scale-a", &stand_in, &model_id, dim)
+                .unwrap();
+        }
+        let upsert_row_per_row = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+
+        // 6. upsert single-transaction (the commit-cadence对照).
+        repo.connection()
+            .unwrap()
+            .execute("DELETE FROM memory_embeddings", [])
+            .unwrap();
+        let mut conn = repo.connection().unwrap();
+        let t0 = Instant::now();
+        {
+            let tx = conn
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .unwrap();
+            let mut ins = tx
+                .prepare(
+                    "INSERT INTO memory_embeddings \
+                     (memory_id, memory_type, chunk_idx, project_id, vector, model_id, dim, created_at) \
+                     VALUES (?1,?2,0,?3,?4,?5,?6, strftime('%s','now'))",
+                )
+                .unwrap();
+            for (id, ty, _) in &rows {
+                let blob: Vec<u8> = stand_in.iter().flat_map(|x| x.to_le_bytes()).collect();
+                ins.execute(rusqlite::params![
+                    id, ty, "scale-a", blob, model_id, dim as i64
+                ])
+                .unwrap();
+            }
+            drop(ins);
+            tx.commit().unwrap();
+        }
+        let upsert_tx_per_row = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        drop(conn);
+
+        // 7. reindex e2e over the same block (force: the probe's own upserts
+        // above populated the same model_id's rows).
+        let mut provider =
+            crate::mcp::server::DefaultMemoryProvider::new(repo, crate::config::Config::default());
+        provider.swap_embedder_for_test(Box::new(embedder));
+        let t0 = Instant::now();
+        let report = provider.reindex_embeddings(None, true, false).unwrap();
+        let reindex_per_row = t0.elapsed().as_secs_f64() * 1000.0 / report.embedded.max(1) as f64;
+        let reindex_rows_per_s = report.embedded as f64 / t0.elapsed().as_secs_f64();
+        assert_eq!(report.embedded, n, "the probe block must re-embed fully");
+
+        println!("── reindex attribution probe ({n} rows, model {model_id}) ──");
+        println!("  tokenize per-text loop : {tokenize_per_row:8.3} ms/row");
+        println!("  tokenize encode_batch  : {encode_batch_per_row:8.3} ms/row");
+        println!("  forward (pre-tokenized): {forward_per_row:8.3} ms/row");
+        println!("  embed e2e              : {embed_per_row:8.3} ms/row");
+        println!("  upsert per-row         : {upsert_row_per_row:8.3} ms/row");
+        println!("  upsert single-tx batch : {upsert_tx_per_row:8.3} ms/row");
+        println!("  reindex e2e            : {reindex_per_row:8.3} ms/row ({reindex_rows_per_s:.1} rows/s)");
+        println!(
+            "  decomposition: forward = {:.1}% of embed e2e, non-forward = {:.3}% \
+             (2026-12-12 forensics baseline: 99% / 0.3%)",
+            forward_per_row / embed_per_row * 100.0,
+            (embed_per_row - forward_per_row) / embed_per_row * 100.0
+        );
     }
 }

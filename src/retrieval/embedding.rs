@@ -83,9 +83,15 @@
 //!   re-measurement — the truncation warning fires for both languages
 //!   either way.
 //!
-//! So the mitigation remains observability (the dropped-token warning), not
-//! chunking — chunking stays deferred, and re-deriving chunk boundaries
-//! against the multilingual bands is part of the P2 follow-up slice.
+//! So the historical mitigation was observability (the dropped-token warning)
+//! alone; 2026-12 slice-1 chunking REPLACED the silent truncation loss: texts
+//! beyond the positional cap are now split into sentence-aligned chunks (see
+//! `chunk_text`), each chunk embedded on its own and stored as its own
+//! `memory_embeddings` row (schema v11, `chunk_idx`), with the fuse side
+//! scoring a memory by its best chunk. The truncation warning below stays for
+//! the direct-`embed` callers (and for the rare chunk whose boundary
+//! re-tokenization would still overflow — which `chunk_text` verifies against
+//! before emitting).
 //!
 //! 2026-12 slice-3 batching: `embed` now groups its input into chunks of
 //! [`EMBED_BATCH`] (16), pads each chunk to the BATCH's longest sequence and
@@ -147,6 +153,26 @@ pub trait EmbeddingProvider: Send + Sync {
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>>;
     fn dim(&self) -> usize;
     fn model_id(&self) -> &str;
+
+    /// Split `text` into embed-sized chunks (the slice-1 chunking contract).
+    ///
+    /// - A text within the provider's positional cap comes back as a SINGLE
+    ///   element: the text VERBATIM. Callers then run the exact pre-chunking
+    ///   pipeline (one `embed` of the whole text), which is what the
+    ///   single-chunk equivalence lock (`batch_pipeline_matches_single_text_
+    ///   semantics`, ≤ 2e-7) pins.
+    /// - A longer text comes back as ≥ 2 chunks: a gapless byte partition of
+    ///   the input (chunks concatenated == the text), each within the cap so
+    ///   no chunk is silently truncated at tokenize time, sentence-aligned
+    ///   where the tokenizer's offsets allow. Order is text order — chunk i
+    ///   precedes chunk i+1, so `chunk_idx` in the vector store is the
+    ///   document order.
+    ///
+    /// Default: the whole text as one chunk — correct for cap-less or stub
+    /// providers; only the real BERT embedder overrides this.
+    fn chunk_text(&self, text: &str) -> Vec<String> {
+        vec![text.to_owned()]
+    }
 }
 
 /// Max texts per forward pass. 16 is the throughput/memory balance: the
@@ -296,8 +322,202 @@ impl CandleBertEmbedder {
         }
     }
 
-    /// Forward-encode the tokenized encodings in [`EMBED_BATCH`] chunks. A
-    /// failed chunk (OOM etc.) is retried at HALF the batch size, recursively
+    /// Content-token capacity of ONE chunk: the positional cap minus the two
+    /// special tokens. `encode(text, add_special_tokens=true)` truncates to
+    /// `max_len` TOTAL ids — measured by `truncation_dropped_token_accounting`
+    /// (encoded length == max_len, kept content == max_len − 2) — so a chunk
+    /// of at most `max_len − 2` content tokens re-encodes to exactly `max_len`
+    /// ids: at the cap, never past it.
+    fn chunk_capacity(&self) -> usize {
+        self.max_len.saturating_sub(2)
+    }
+
+    /// Slice-1 chunking (schema v11's write-side counterpart). See the trait
+    /// method's contract; this implementation:
+    ///
+    /// 1. Fast path — one no-truncation tokenize of the whole text
+    ///    (`length_tokenizer`, the same instance the truncation warning
+    ///    uses). Within [`Self::chunk_capacity`] → the text VERBATIM as the
+    ///    only chunk: the pre-chunking pipeline bit-for-bit.
+    /// 2. PARAGRAPH-FIRST packing — blank-line paragraph boundaries are HARD
+    ///    edges: paragraphs are greedily packed into windows of
+    ///    [`Self::chunk_capacity`], but no chunk ever merges ACROSS a blank
+    ///    line, and a paragraph larger than the window falls back to
+    ///    sentence-aligned token windows INSIDE the paragraph.
+    /// 3. Sentence-aligned windows — inside an oversized paragraph, token
+    ///    windows of the capacity have their ends snapped BACK to the nearest
+    ///    sentence boundary in the window's back half (never below half the
+    ///    window: degenerate one-sentence-per-two-chunk splits would double
+    ///    storage for nothing).
+    /// 4. Verification — every emitted piece is re-tokenized (no truncation)
+    ///    and accepted only when it still fits the capacity. Boundary
+    ///    re-tokenization can in principle re-merge pieces differently than
+    ///    the outer encoding assumed (a lost merge can only ADD pieces — the
+    ///    risk is overflow, exactly what would silently truncate the chunk's
+    ///    tail); a piece that overflows recurses on its own tokenization and
+    ///    shrinks strictly. This upgrades "fits the cap" from hope to
+    ///    guarantee: NO chunk can ever enter the tokenizer's truncation.
+    ///
+    /// Byte ranges are gapless at every level (paragraph ranges cover the
+    /// text; chunk k+1 starts at chunk k's end; the last chunk runs to the
+    /// text's end), so chunks concatenated == the input — no token lost,
+    /// none duplicated.
+    ///
+    /// Why paragraphs are HARD edges (measured, not stylistic): the first
+    /// real-model run showed the tail-dilution failure mode — a short tail
+    /// section (a handful of sentences) merged into the last full window
+    /// becomes ~10% of a 510-token chunk, and a tail-topic query's best-chunk
+    /// cosine lands at 0.16, BELOW the 0.25 `min_cosine` floor: chunking
+    /// existed, but the vector arm still could not vouch for the tail.
+    /// Paragraph isolation puts the tail in its own chunk and the same
+    /// probe measures 0.46. Sentence boundaries stay the preference WITHIN
+    /// a paragraph; blank lines are where authors already declared "new
+    /// topic here".
+    ///
+    /// Remaining strategy decisions, argued (the "first version takes the
+    /// simple correct form" line):
+    /// - NO overlap (stride == window): overlapping windows duplicate their
+    ///   overlap into two chunks — double storage and double forwards for a
+    ///   max-cosine scorer that gains nothing from near-identical duplicate
+    ///   candidates (the same region cannot match the same query "more").
+    ///   If measured recall someday argues for overlap, it is a one-line
+    ///   change behind the window loop — deliberately not spent now.
+    /// - The query side is NOT chunked: `fuse` embeds the query once and
+    ///   scores it against every chunk of every candidate (max cosine).
+    ///   Queries are short; a >cap query degrades to its prefix exactly as
+    ///   it always did (its warning still fires via the embed path).
+    fn chunk_windows(&self, text: &str, out: &mut Vec<String>) {
+        let cap = self.chunk_capacity();
+        let full = match self.length_tokenizer.encode(text, false) {
+            Ok(enc) => enc,
+            Err(_) => {
+                // Defer to embed's per-text failure contract: emit the whole
+                // text and let embed()'s tokenize fail that one position.
+                out.push(text.to_owned());
+                return;
+            }
+        };
+        let n = full.get_ids().len();
+        if n <= cap {
+            // Fast path: the text VERBATIM (never a reconstructed substring —
+            // the single-chunk equivalence lock holds only for the untouched
+            // input).
+            out.push(text.to_owned());
+            return;
+        }
+        // Slow path: paragraph-first packing (see the doc — HARD blank-line
+        // edges). `group_*` accumulates consecutive short paragraphs; a long
+        // paragraph flushes the group and windows inside itself.
+        let mut group_start = 0usize;
+        let mut group_end = 0usize;
+        let mut group_tokens = 0usize;
+        let mut group_open = false;
+        for (b0, b1) in paragraph_ranges(text) {
+            let seg = &text[b0..b1];
+            let seg_tokens = self
+                .length_tokenizer
+                .encode(seg, false)
+                .map(|e| e.get_ids().len())
+                .unwrap_or(0);
+            if seg_tokens > cap {
+                if group_open {
+                    self.flush_group(text, group_start, group_end, cap, out);
+                    group_open = false;
+                }
+                self.window_by_tokens(seg, out);
+                continue;
+            }
+            if group_open && group_tokens + seg_tokens > cap {
+                self.flush_group(text, group_start, group_end, cap, out);
+                group_open = false;
+            }
+            if !group_open {
+                group_start = b0;
+                group_open = true;
+            }
+            group_end = b1;
+            group_tokens += seg_tokens;
+        }
+        if group_open {
+            self.flush_group(text, group_start, group_end, cap, out);
+        }
+    }
+
+    /// Emit the accumulated byte range as one chunk, or — when boundary
+    /// re-tokenization pushed it past the capacity (rare) — re-window it by
+    /// its own tokenization ([`Self::chunk_windows`]; strictly smaller input,
+    /// so the recursion terminates).
+    fn flush_group(&self, text: &str, b0: usize, b1: usize, cap: usize, out: &mut Vec<String>) {
+        let piece = &text[b0..b1];
+        match self.length_tokenizer.encode(piece, false) {
+            Ok(enc) if enc.get_ids().len() <= cap => out.push(piece.to_owned()),
+            _ => self.chunk_windows(piece, out),
+        }
+    }
+
+    /// Sentence-aligned token windows over one text KNOWN to exceed the
+    /// capacity (the oversized-paragraph fallback). The caller picks the
+    /// snap discipline; see [`Self::chunk_windows`] for the strategy notes.
+    fn window_by_tokens(&self, text: &str, out: &mut Vec<String>) {
+        let cap = self.chunk_capacity();
+        let full = match self.length_tokenizer.encode(text, false) {
+            Ok(enc) => enc,
+            Err(_) => {
+                out.push(text.to_owned());
+                return;
+            }
+        };
+        let n = full.get_ids().len();
+        if n <= cap {
+            out.push(text.to_owned());
+            return;
+        }
+        let offsets = full.get_offsets();
+        let mut start = 0usize;
+        while start < n {
+            let mut end = (start + cap).min(n);
+            if end < n {
+                // Snap the window's end back to the nearest sentence boundary
+                // in the back half (chunk keeps ≥ half the window).
+                let floor = start + cap / 2;
+                for k in (floor + 1..=end).rev() {
+                    if ends_sentence_before(text, offsets[k].0) {
+                        end = k;
+                        break;
+                    }
+                }
+            }
+            let b0 = if start == 0 {
+                0
+            } else {
+                floor_to_char_boundary(text, offsets[start].0)
+            };
+            let b1 = if end == n {
+                text.len()
+            } else {
+                floor_to_char_boundary(text, offsets[end].0)
+            };
+            let piece = &text[b0..b1];
+            match self.length_tokenizer.encode(piece, false) {
+                Ok(enc) if enc.get_ids().len() <= cap => out.push(piece.to_owned()),
+                _ => {
+                    // Boundary-effect overflow (rare): re-window THIS piece by
+                    // its own tokenization — strictly smaller inputs, so the
+                    // recursion terminates.
+                    self.chunk_windows(piece, out);
+                }
+            }
+            start = end;
+        }
+    }
+
+    /// Forward-encode the tokenized encodings in [`EMBED_BATCH`] chunks.
+    /// `pub(crate)` only so the reindex attribution probe (`retrieval::eval`)
+    /// can time the forward pass DIRECTLY over pre-tokenized encodings —
+    /// the decomposition table needs the forward cost isolated, not
+    /// re-derived by subtraction from `embed`. Not part of any public API.
+    ///
+    /// A failed chunk (OOM etc.) is retried at HALF the batch size, recursively
     /// down to single texts, so one pathological text can never poison its
     /// batch: a text whose single-text forward still fails comes back as an
     /// EMPTY vector at its position (the same per-position failure contract
@@ -306,7 +526,10 @@ impl CandleBertEmbedder {
     /// (via references, no reordering of the owned `Vec`) so each chunk pads
     /// to a same-length neighborhood; output positions mirror the input
     /// slice exactly.
-    fn forward_with_batch_retry(&self, encs: &[&tokenizers::Encoding]) -> Result<Vec<Vec<f32>>> {
+    pub(crate) fn forward_with_batch_retry(
+        &self,
+        encs: &[&tokenizers::Encoding],
+    ) -> Result<Vec<Vec<f32>>> {
         let mut out = Vec::with_capacity(encs.len());
         for chunk in encs.chunks(EMBED_BATCH) {
             out.extend(self.forward_chunk(chunk)?);
@@ -388,6 +611,12 @@ impl CandleBertEmbedder {
 }
 
 impl EmbeddingProvider for CandleBertEmbedder {
+    fn chunk_text(&self, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        self.chunk_windows(text, &mut out);
+        out
+    }
+
     fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
         if texts.is_empty() {
             return Ok(Vec::new());
@@ -461,6 +690,70 @@ impl EmbeddingProvider for CandleBertEmbedder {
     }
 }
 
+/// Whether the byte position `pos` in `text` is a sentence boundary — the
+/// chunk-window snap signal. A boundary is the token start right AFTER a
+/// sentence end; the end is detected on the text before `pos` with trailing
+/// spaces/tabs trimmed (a token after `"...end. Then"` starts at `Then`, with
+/// the terminator one space back). Rules:
+/// - a newline qualifies directly (log-style lines end without punctuation);
+/// - unambiguous terminators (`。！？；!?;`) qualify;
+/// - ASCII `.` qualifies only when it ends a WORD — the char before the dot
+///   must not be a digit, so decimals and version numbers (`3.5`, `v0.18.0`)
+///   never split mid-number even when a token boundary lands right after
+///   the dot.
+fn ends_sentence_before(text: &str, pos: usize) -> bool {
+    let Some(head) = text.get(..pos) else {
+        return false; // non-boundary offset (defensive): never snap here
+    };
+    let trimmed = head.trim_end_matches([' ', '\t']);
+    if trimmed.ends_with('\n') {
+        return true;
+    }
+    match trimmed.chars().next_back() {
+        Some('。' | '！' | '？' | '；' | '!' | '?' | ';') => true,
+        Some('.') => !trimmed[..trimmed.len() - '.'.len_utf8()]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_numeric()),
+        _ => false,
+    }
+}
+
+/// Byte ranges of the blank-line paragraphs of `text`: split points are
+/// `\n\n` runs (v1 takes the strict two-newline form; blank lines padded
+/// with spaces are a refinement, not needed by the corpora this serves).
+/// The ranges are GAPLESS and cover the whole text — each paragraph keeps
+/// its trailing newline, so concatenating the slices reproduces the input
+/// (the gapless-partition guarantee of `chunk_windows` survives the
+/// paragraph pass).
+fn paragraph_ranges(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
+            ranges.push((start, i + 1)); // previous paragraph keeps the first \n
+            start = i + 1; // next paragraph begins at the second \n
+        }
+        i += 1;
+    }
+    ranges.push((start, text.len()));
+    ranges
+}
+
+/// Snap a byte offset DOWN to a char boundary. Tokenizer offsets are char
+/// boundaries in practice; the floor only keeps a stray normalization
+/// artifact from panicking a slice. Chunk k+1's start is computed from the
+/// SAME offset as chunk k's end, so both floor identically and the partition
+/// stays gapless.
+fn floor_to_char_boundary(text: &str, mut pos: usize) -> usize {
+    while pos > 0 && !text.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
+}
+
 /// Ensure model files exist in `dir`; fetch from the HuggingFace Hub on first
 /// run when missing. Air-gapped users provide the files (or `model_path`) and
 /// no network is touched.
@@ -488,6 +781,81 @@ pub fn ensure_model(model_id: &str, dir: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chunk-window snap signal (pure text logic — CI-runnable, no
+    /// model). Terminators snap (including across trailing spaces — the
+    /// token AFTER a sentence starts at its first word); ASCII `.` only
+    /// when it ends a word, not inside `3.5` / `v0.18.0`; newline always;
+    /// any non-terminator position — including non-boundary offsets —
+    /// never snaps.
+    #[test]
+    fn ends_sentence_before_terminators() {
+        let t = "Nightly job ran. Then 3.5 seconds passed。Next\nline ends here";
+        let p = |s: &str| t.find(s).unwrap();
+        assert!(
+            ends_sentence_before(t, p("Then")),
+            "'.' + trailing space snaps"
+        );
+        assert!(
+            !ends_sentence_before(t, p("seconds")),
+            "'.' inside 3.5 must NOT snap"
+        );
+        assert!(ends_sentence_before(t, p("Next")), "'。' snaps");
+        assert!(ends_sentence_before(t, p("line")), "'\\n' snaps");
+        assert!(
+            !ends_sentence_before(t, p("Nightly")),
+            "word start is not a boundary"
+        );
+        assert!(
+            !ends_sentence_before(t, p("here")),
+            "no terminator before a plain word"
+        );
+        assert!(
+            !ends_sentence_before(t, t.len()),
+            "text end without a terminator"
+        );
+        // Version-number boundaries: a token edge right after the dot must
+        // not snap mid-number.
+        let v = "reindex ships in v0.18.0 now";
+        let pv = v.find("now").unwrap();
+        assert!(
+            !ends_sentence_before(v, pv),
+            "the '.' before '0' is a version dot, not a sentence end"
+        );
+        // Mid-character offset (defensive path): never snaps, never panics.
+        let cjk = "数据库文件被锁死";
+        let mid = 1usize; // inside the first CJK char's 3-byte UTF-8 sequence
+        assert!(!ends_sentence_before(cjk, mid));
+        assert_eq!(floor_to_char_boundary(cjk, mid), 0);
+        assert_eq!(floor_to_char_boundary(cjk, 0), 0);
+    }
+
+    /// Paragraph ranges: gapless coverage (slices concatenated reproduce the
+    /// input), blank-line edges honored, no blank line → single paragraph.
+    #[test]
+    fn paragraph_ranges_are_gapless_and_honor_blank_lines() {
+        let t = "para one line 1\npara one line 2\n\npara two\n\npara three tail";
+        let ranges = paragraph_ranges(t);
+        let slices: Vec<&str> = ranges.iter().map(|(a, b)| &t[*a..*b]).collect();
+        assert_eq!(slices.len(), 3, "two blank lines → three paragraphs");
+        assert!(slices[0].starts_with("para one line 1"));
+        assert!(slices[1].contains("para two"));
+        assert!(slices[2].contains("para three tail"));
+        // Gapless coverage: the slices concatenate to the input byte-for-byte.
+        let joined: String = slices.concat();
+        assert_eq!(joined, t);
+        // A longer newline run still partitions gaplessly (empty middle
+        // paragraphs are legal: they pack as zero tokens).
+        let t3 = "a\n\n\nb";
+        let slices3: Vec<&str> = paragraph_ranges(t3)
+            .iter()
+            .map(|(a, b)| &t3[*a..*b])
+            .collect();
+        assert_eq!(slices3.concat(), t3);
+        // No blank line → exactly one paragraph spanning the whole text.
+        let one = paragraph_ranges("single\nparagraph\nwith newlines");
+        assert_eq!(one, vec![(0, "single\nparagraph\nwith newlines".len())]);
+    }
 
     #[test]
     #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
@@ -1093,6 +1461,14 @@ mod tests {
     /// per-text cosine collapses by 0.1+ (the P0 signature) and the
     /// assertions below fail loudly; the accepted baseline drift is the
     /// measured gemm-level 1-2 ulp (max 1.3e-7), bounded at 2e-7.
+    ///
+    /// Slice-1 chunking note: this lock pins `embed()` itself, which does NOT
+    /// chunk — chunking lives in `chunk_text` and its callers. A single-chunk
+    /// (≤ capacity) text therefore rides this lock unchanged (same text in,
+    /// same vector out), and the chunked path carries the same bound through
+    /// `chunked_long_doc_splits_and_recalls_tail` below (per-chunk batch vs
+    /// single ≤ 2e-7). The >512-token fixture here still exercises the
+    /// truncation behavior — which now only DIRECT embed callers reach.
     #[test]
     #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
     fn batch_pipeline_matches_single_text_semantics() {
@@ -1343,6 +1719,204 @@ mod tests {
             max_cosine_gap <= 2e-7,
             "high-pad-ratio batch vs single cosine drifted {max_cosine_gap:.3e} > 2e-7 \
              (P0 recurrence guard)"
+        );
+    }
+
+    /// Slice-1 chunking lock, against the REAL tokenizer/model. Pins the five
+    /// facts the schema-v11 write path stands on:
+    ///
+    /// 1. Fast path: a within-capacity text chunks to `[text]` VERBATIM —
+    ///    the single-chunk contract the equivalence lock rides on.
+    /// 2. A >cap text splits into ≥2 chunks and EVERY chunk re-verifies:
+    ///    content tokens ≤ cap under the no-truncation tokenizer AND an
+    ///    empty `overflowing` under the truncated one — no chunk can ever
+    ///    silently lose its tail (the failure mode chunking exists to kill).
+    /// 3. Chunks concatenated == the input: a gapless partition — no token
+    ///    lost between windows, none duplicated (snap-back moves the boundary
+    ///    earlier, never leaves a hole).
+    /// 4. Each chunk's BATCHED vector matches the legacy single-text
+    ///    pipeline at the equivalence-lock bound (≤ 2e-7) — chunking changed
+    ///    WHAT gets embedded, not HOW.
+    /// 5. Tail-recall contrast: the tail-topic query scores the BEST chunk
+    ///    above the 0.25 `min_cosine` floor, while the whole-text TRUNCATED
+    ///    vector (exactly v0.18.0's stored vector for this text) sits
+    ///    unrelated-band below it — the measured truncation loss this slice
+    ///    restores, asserted as a strict `best_chunk > truncated` gap plus
+    ///    the floor. PARAGRAPH ISOLATION IS LOAD-BEARING here: the first
+    ///    (sentence-window-only) implementation merged the short tail
+    ///    section into the last full window — tail ≈ 10% of a 510-token
+    ///    chunk — and the same query measured best-chunk 0.1637, BELOW the
+    ///    floor. With blank-line paragraph edges the tail is its own chunk
+    ///    (golden-corpus path measured 0.4620).
+    ///
+    /// The corpus shapes mirror the golden rows: an episodic-style ops log
+    /// (English, sentence-per-line paragraphs) with a distinctive tail
+    /// section, plus a pure-Chinese doc exercising the CJK terminator snap.
+    #[test]
+    #[ignore = "requires local model in ~/.engram/models; run manually with --features semantic"]
+    fn chunked_long_doc_splits_and_recalls_tail() {
+        let dir = dirs::home_dir()
+            .unwrap()
+            .join(".engram/models/paraphrase-multilingual-MiniLM-L12-v2");
+        ensure_model(
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+            &dir,
+        )
+        .unwrap();
+        let e = CandleBertEmbedder::from_local(
+            &dir,
+            "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2",
+        )
+        .unwrap();
+
+        // ── 1. fast path: single chunk, verbatim ──
+        assert_eq!(
+            e.chunk_text("hello world"),
+            vec!["hello world".to_string()],
+            "within-cap text must come back untouched (single-chunk equivalence)"
+        );
+
+        // ── English long doc: ops-log body + distinctive tail section ──
+        // Paragraph-shaped like the golden row: a large steady-state body,
+        // then a BLANK-LINE break before the tail section so paragraph-first
+        // packing must isolate the tail.
+        let mut text: String = (0..40)
+            .map(|i| {
+                format!(
+                    "Operations log entry {i}: the ingest worker processed its batch and the \
+                     commit cadence held steady across the fleet overnight."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str("\n\n");
+        text.push_str(
+            "Section 9: TLS certificate rotation automation.\n\
+             The certificate rotation job renews the edge TLS certificates seven days before \
+             expiry and writes the renewed pem file to the secret store.\n\
+             Rotation alerts fire when the certificate check job cannot reach the ACME \
+             endpoint twice in a row.",
+        );
+
+        let chunks = e.chunk_text(&text);
+        assert!(
+            chunks.len() >= 2,
+            "a >cap text must split, got {} chunk(s)",
+            chunks.len()
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|c| c.contains("TLS certificate rotation")),
+            "the tail section must own a chunk (paragraph isolation) — merged into a \
+             full window it dilutes below the min_cosine floor (measured 0.1637)"
+        );
+        let cap = e.chunk_capacity();
+        for (i, c) in chunks.iter().enumerate() {
+            let enc = e.length_tokenizer.encode(c.as_str(), false).unwrap();
+            assert!(
+                enc.get_ids().len() <= cap,
+                "chunk {i} exceeded the content capacity ({} > {cap})",
+                enc.get_ids().len()
+            );
+            let trunc = e.tokenizer.encode(c.as_str(), true).unwrap();
+            assert!(
+                trunc.get_overflowing().is_empty(),
+                "chunk {i} hit the tokenizer's truncation — its tail would vanish silently"
+            );
+            println!(
+                "chunk {i}: {} chars, {} content tokens",
+                c.chars().count(),
+                enc.get_ids().len()
+            );
+        }
+        assert_eq!(
+            chunks.concat(),
+            text,
+            "chunks must be a gapless partition of the input"
+        );
+
+        // ── 4. per-chunk batch equivalence (the lock, extended to chunks) ──
+        let refs: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        let batch = e.embed(&refs).unwrap();
+        assert_eq!(batch.len(), chunks.len());
+        for (i, c) in chunks.iter().enumerate() {
+            let single = legacy_single_embed(&e, c.as_str()).unwrap();
+            let diff: f32 = batch[i]
+                .iter()
+                .zip(&single)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                diff <= 2e-7,
+                "chunk {i} batch vector diverged from the single-text pipeline \
+                 ({diff:.3e} > 2e-7) — the equivalence lock does not cover the chunked path"
+            );
+        }
+
+        // ── 5. tail-recall contrast ──
+        const TAIL_QUERY: &str = "TLS certificate rotation automation renew expiry";
+        let q = e.embed(&[TAIL_QUERY]).unwrap().remove(0);
+        let cosine =
+            |a: &[f32], b: &[f32]| -> f32 { a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() };
+        for (i, v) in batch.iter().enumerate() {
+            println!("chunk {i} cosine vs tail query: {:.4}", cosine(&q, v));
+        }
+        let best_chunk = batch.iter().map(|v| cosine(&q, v)).fold(f32::MIN, f32::max);
+        // The v0.18.0 whole-text vector: embed still truncates its input at
+        // the positional cap, so this IS the stored vector a pre-chunking
+        // binary would have served for `text`.
+        let truncated = e.embed(&[&text]).unwrap().remove(0);
+        let whole_truncated = cosine(&q, &truncated);
+        println!(
+            "tail recall: best chunk {best_chunk:.4} vs whole-text truncated \
+             {whole_truncated:.4} ({} chunks)",
+            chunks.len()
+        );
+        assert!(
+            best_chunk >= 0.25,
+            "the tail-topic query's best-chunk cosine must clear the 0.25 min_cosine \
+             floor — the vector arm must be able to vouch for the tail on its own \
+             (golden-corpus path measured 0.4620 with paragraph isolation; merged-tail \
+             measured 0.1637), got {best_chunk:.4}"
+        );
+        assert!(
+            best_chunk > whole_truncated,
+            "chunking must beat the truncated whole-text vector for tail content \
+             (best chunk {best_chunk:.4} vs truncated {whole_truncated:.4}) — the truncation \
+             loss this slice restores is gone"
+        );
+
+        // ── CJK variant: the '。'/newline snap through the real tokenizer ──
+        let mut cjk_doc: String = (0..30)
+            .map(|i| format!("{i} 号节点：采集任务按计划完成，检查点节奏保持稳定，无需人工介入。"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        cjk_doc.push_str("\n\n第九节：TLS 证书轮换自动化。证书轮换任务会在到期前七天自动续期。");
+        let cjk_chunks = e.chunk_text(&cjk_doc);
+        assert!(
+            cjk_chunks.len() >= 2,
+            "a >cap CJK text must split, got {} chunk(s)",
+            cjk_chunks.len()
+        );
+        assert_eq!(
+            cjk_chunks.concat(),
+            cjk_doc,
+            "CJK partition must be gapless"
+        );
+        for (i, c) in cjk_chunks.iter().enumerate() {
+            let enc = e.length_tokenizer.encode(c.as_str(), false).unwrap();
+            assert!(enc.get_ids().len() <= cap, "CJK chunk {i} exceeded the cap");
+            let trunc = e.tokenizer.encode(c.as_str(), true).unwrap();
+            assert!(
+                trunc.get_overflowing().is_empty(),
+                "CJK chunk {i} hit the tokenizer's truncation"
+            );
+        }
+        println!(
+            "cjk doc: {} chars → {} chunks",
+            cjk_doc.chars().count(),
+            cjk_chunks.len()
         );
     }
 }
