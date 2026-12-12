@@ -420,50 +420,37 @@ impl EmbeddingService {
         // would be embedded: already-embedded rows count as skipped, dry_run
         // counts them as would-embed WITHOUT collecting (no embed, no write).
         let mut pending: Vec<(&'static str, String, String, Vec<String>)> = Vec::new();
-        for m in repo.list_active_episodic(project)? {
-            report.total += 1;
-            if !force && already.contains(&m.id) {
-                report.skipped += 1;
-            } else if dry_run {
-                report.embedded += 1; // would embed
-            } else {
-                let chunks = embedder.chunk_text(&m.embedding_text());
-                pending.push(("episodic", m.id, m.project_id, chunks));
-            }
+        // The four kind passes are one identical loop each — the only
+        // differences are the `list_active_*` method and the kind tag — so a
+        // LOCAL macro_rules! expands the four (the `impl_memory_crud!` family
+        // in storage/macros.rs is the project precedent for exactly this
+        // four-kind repetition; a shared accessor trait would touch the model
+        // layer, which a mechanical dedup must not). Per-row report semantics
+        // are invariant under the expansion — total counts every active row,
+        // skipped counts already-embedded ones, embedded counts would-embed
+        // under dry_run (real embeds increment later, per block) — pinned by
+        // `reindex_backfills_then_recalls` (mcp/server_tests.rs), which
+        // asserts total/embedded/skipped across the embed, re-run, --force
+        // and dry-run paths.
+        macro_rules! collect_pending {
+            ($list_fn:ident, $kind:literal) => {
+                for m in repo.$list_fn(project)? {
+                    report.total += 1;
+                    if !force && already.contains(&m.id) {
+                        report.skipped += 1;
+                    } else if dry_run {
+                        report.embedded += 1; // would embed
+                    } else {
+                        let chunks = embedder.chunk_text(&m.embedding_text());
+                        pending.push(($kind, m.id, m.project_id, chunks));
+                    }
+                }
+            };
         }
-        for m in repo.list_active_decision(project)? {
-            report.total += 1;
-            if !force && already.contains(&m.id) {
-                report.skipped += 1;
-            } else if dry_run {
-                report.embedded += 1; // would embed
-            } else {
-                let chunks = embedder.chunk_text(&m.embedding_text());
-                pending.push(("decision", m.id, m.project_id, chunks));
-            }
-        }
-        for m in repo.list_active_failure(project)? {
-            report.total += 1;
-            if !force && already.contains(&m.id) {
-                report.skipped += 1;
-            } else if dry_run {
-                report.embedded += 1; // would embed
-            } else {
-                let chunks = embedder.chunk_text(&m.embedding_text());
-                pending.push(("failure", m.id, m.project_id, chunks));
-            }
-        }
-        for m in repo.list_active_procedural(project)? {
-            report.total += 1;
-            if !force && already.contains(&m.id) {
-                report.skipped += 1;
-            } else if dry_run {
-                report.embedded += 1; // would embed
-            } else {
-                let chunks = embedder.chunk_text(&m.embedding_text());
-                pending.push(("procedural", m.id, m.project_id, chunks));
-            }
-        }
+        collect_pending!(list_active_episodic, "episodic");
+        collect_pending!(list_active_decision, "decision");
+        collect_pending!(list_active_failure, "failure");
+        collect_pending!(list_active_procedural, "procedural");
         // Blocks over the FLATTENED chunk texts: groups are never split
         // across blocks (a group larger than the block runs alone — embed
         // batches internally, so the only cost is bucketing scope).

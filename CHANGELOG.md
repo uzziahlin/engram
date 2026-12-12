@@ -5,6 +5,16 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.2] - 2026-12-12
+
+### Changed
+- **reindex 收集段四段同构循环收拢为局部 `collect_pending!` 宏**（`embedding_service.rs`）：episodic/decision/failure/procedural 四段逐字同构 10 行循环参数化（差异点仅 `list_active_X` 方法名与 kind 字面量），`impl_memory_crud!` 宏族先例形态、不动模型层。零行为变化——四计数（total/embedded/skipped/failed）语义由 `reindex_backfills_then_recalls` 真模型四路径断言（embed/skip/force/dry-run）钉住；`eval.rs` 探针的同构收集循环不动（测量工具保持基线可复现）。新增第 5 种记忆类型的同步面从 ≥3 处收敛为 1 处。
+- **`reindex_attribution_probe` 新增 mixed long-doc 语料段**（#[ignore] 测量工具扩展，print-only 无阈值）：200 短 + 56 长（LONGDOC_CONTENT 模板，>2000 字符占比 21.9% ≈ 真实库受害行形态），`seed_scale_corpus` 与 bench 基线零变化；混合段 tokenizer 复制 `from_local` 形态（512 truncation、禁 padding）避开 tokenizer.json 内置 128 truncation 的测量污染。输出追加 "mixed long-doc form" 段：forward/embed e2e/reindex e2e rows/s、**pad 比例 Σ(Smax−len)/Σlen**（分桶第二段收益上界的直接测量）与批组成统计（cap 触发数、Smax 序列）。
+- **裁决数据（2026-12-12 实测）**：pad 比例 **0.093**（8953/96279 tokens over 30 batches）——长度分桶第二段（Smax 跳变切批/token 预算装箱）收益上界 ≈9.3%，非大杠杆；真正主导是长 chunk 真实 token 的注意力 S² 计算（mixed 段 forward 83.3 ms/flatten-row vs 短文段 7.5，reindex 6.1 vs 131.9 rows/s），分桶无法回收该部分；Smax 序列显示长文端一阶段排序已近最优（同长扎堆）、cap 触发 0 次。**「长度分桶第二段」正式证伪销档**（探针输出在案可复查）。
+
+### Fixed
+- 探针测量口径修正（随 b 顺带）：`LONGDOC_CONTENT` 实测每行 ≈2300+ tokens（chunk 产出 5 chunks），与既有注释「≈800/≈1500 tokens」均不符——本次未动注释正文，实测数字以探针输出为准（两处陈旧注释待下批刷新）。
+
 ## [0.20.1] - 2026-12-12
 
 ### Changed

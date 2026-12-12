@@ -3080,5 +3080,280 @@ mod tests {
             forward_per_row / embed_per_row * 100.0,
             (embed_per_row - forward_per_row) / embed_per_row * 100.0
         );
+
+        // ── mixed long-doc form (bucketing-second-stage evidence) ────────
+        //
+        // Second corpus segment: the real-library victim-row shape — long
+        // rows (>2000 chars, the measured ~21% share) mixed into the same
+        // short scale-corpus shape. LONGDOC_CONTENT (the golden long-doc
+        // body, comfortably past the positional cap) is the long-row
+        // template: reindex's chunk_text turns each long memory into several
+        // ≤cap-token chunk rows, and the FLATTENED chunk rows — not the
+        // memories — are what the length bucketing and the padded forwards
+        // see. `seed_scale_corpus` itself is untouched (bench shares it);
+        // the long rows are seeded directly here.
+        //
+        // PRINT ONLY, no thresholds (measurement-tool convention above).
+        // The pad ratio is the DIRECT measurement of the bucketing-second-
+        // stage gain upper bound: Σ pad tokens / Σ real tokens over the
+        // EXACT batches embed() runs for this corpus shape (per-text
+        // tokenize → stable length sort → EMBED_BATCH chunks → pad to the
+        // batch's Smax), replicated per reindex block.
+        const MIXED_SHORT_ROWS: usize = 200; // 50 scale-corpus groups × 4 kinds
+        const MIXED_LONG_ROWS: usize = 56; // 14 per kind → 56/256 = 21.9% ≈ ~21%
+        let mixed_embedder = CandleBertEmbedder::from_local(&dir, &config.model_id).unwrap();
+
+        // The tokenizer SHAPE `from_local` gives the embedder: the published
+        // tokenizer.json's built-in truncation (128!) and Fixed padding are
+        // overridden — truncation at the model's positional cap, no padding —
+        // exactly embedding.rs `from_local`. Without this, `probe_tok`'s
+        // 128-token file truncation would silently clip every long chunk and
+        // the S measurements below would be fiction.
+        let model_cap = {
+            let cfg: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+                    .unwrap();
+            cfg["max_position_embeddings"].as_u64().unwrap_or(512) as usize
+        }
+        .min(512);
+        let mut mixed_tok = Tokenizer::from_file(dir.join("tokenizer.json")).unwrap();
+        mixed_tok
+            .with_truncation(Some(tokenizers::TruncationParams {
+                max_length: model_cap,
+                ..Default::default()
+            }))
+            .unwrap();
+        mixed_tok.with_padding(None);
+
+        let mixed_repo = MemoryRepository::new_in_memory().unwrap();
+        mixed_repo.initialize_schema().unwrap();
+        seed_scale_corpus(&mixed_repo, MIXED_SHORT_ROWS);
+        for i in 0..(MIXED_LONG_ROWS / 4) {
+            let ts = 2_000_000 + i as i64;
+            // One LONGDOC body per row, in the field each kind's
+            // `embedding_text` actually embeds (title+rationale /
+            // incident+root_cause / summary+content / name+steps); the
+            // non-embedded fields carry short labels.
+            mixed_repo
+                .create_episodic(&EpisodicMemory {
+                    id: format!("ld-ep-{i:02}"),
+                    project_id: "scale-a".into(),
+                    session_id: format!("ld{i}"),
+                    summary: "ingest fleet quarterly assessment long-doc row".into(),
+                    content: LONGDOC_CONTENT.into(),
+                    files_touched: vec![],
+                    related_commits: vec![],
+                    importance: 0.5,
+                    tags: vec!["longdoc".into()],
+                    created_at: ts,
+                    updated_at: ts,
+                })
+                .unwrap();
+            mixed_repo
+                .create_decision(&DecisionMemory {
+                    id: format!("ld-de-{i:02}"),
+                    project_id: "scale-a".into(),
+                    title: "ingest fleet quarterly assessment long-doc row".into(),
+                    context: "full assessment notes recorded in the rationale".into(),
+                    rationale: LONGDOC_CONTENT.into(),
+                    tradeoffs: "none beyond the assessment notes".into(),
+                    related_files: vec![],
+                    tags: vec!["longdoc".into()],
+                    importance: 0.5,
+                    superseded_by: None,
+                    created_at: ts,
+                    updated_at: ts,
+                })
+                .unwrap();
+            mixed_repo
+                .create_failure(&FailureMemory {
+                    id: format!("ld-fa-{i:02}"),
+                    project_id: "scale-a".into(),
+                    incident: "ingest fleet quarterly assessment long-doc row".into(),
+                    root_cause: LONGDOC_CONTENT.into(),
+                    fix: "see the assessment notes in the root cause".into(),
+                    prevention: "steady-state monitoring per the notes".into(),
+                    severity: 2,
+                    tags: vec!["longdoc".into()],
+                    created_at: ts,
+                    updated_at: ts,
+                })
+                .unwrap();
+            mixed_repo
+                .create_procedural(&ProceduralMemory {
+                    id: format!("ld-pr-{i:02}"),
+                    project_id: "scale-a".into(),
+                    workflow_name: "ingest fleet quarterly assessment long-doc row".into(),
+                    steps: vec![LONGDOC_CONTENT.into()],
+                    related_tools: vec![],
+                    tags: vec!["longdoc".into()],
+                    importance: 0.5,
+                    created_at: ts,
+                    updated_at: ts,
+                })
+                .unwrap();
+        }
+
+        // Collect (id, kind, embedding text) per memory — the probe-side
+        // mirror of the short-corpus collection above — then measure the
+        // victim-share and chunk each text into the flatten reindex feeds.
+        let mut mixed_rows: Vec<(String, &'static str, String)> = Vec::new();
+        for m in mixed_repo.list_active_episodic(None).unwrap() {
+            mixed_rows.push((m.id.clone(), "episodic", m.embedding_text()));
+        }
+        for m in mixed_repo.list_active_decision(None).unwrap() {
+            mixed_rows.push((m.id.clone(), "decision", m.embedding_text()));
+        }
+        for m in mixed_repo.list_active_failure(None).unwrap() {
+            mixed_rows.push((m.id.clone(), "failure", m.embedding_text()));
+        }
+        for m in mixed_repo.list_active_procedural(None).unwrap() {
+            mixed_rows.push((m.id.clone(), "procedural", m.embedding_text()));
+        }
+        assert_eq!(mixed_rows.len(), MIXED_SHORT_ROWS + MIXED_LONG_ROWS);
+        let over_2000 = mixed_rows.iter().filter(|(.., t)| t.len() > 2000).count();
+        let mixed_groups: Vec<(String, &'static str, Vec<String>)> = mixed_rows
+            .into_iter()
+            .map(|(id, kind, text)| {
+                let chunks = mixed_embedder.chunk_text(&text);
+                (id, kind, chunks)
+            })
+            .collect();
+
+        // reindex's exact block shape: the flatten accumulates until
+        // REINDEX_BLOCK rows (groups never split across blocks; an oversized
+        // group runs alone) — mirror of the block loop in
+        // `EmbeddingService::reindex`, so the batch stats below measure the
+        // batches the REAL reindex forwards, not a hypothetical one-block
+        // shape.
+        let mut mixed_blocks: Vec<Vec<&(String, &'static str, Vec<String>)>> = Vec::new();
+        let mut cur: Vec<&(String, &'static str, Vec<String>)> = Vec::new();
+        let mut cur_rows = 0usize;
+        for g in &mixed_groups {
+            if !cur.is_empty()
+                && cur_rows + g.2.len() > crate::mcp::embedding_service::REINDEX_BLOCK
+            {
+                mixed_blocks.push(std::mem::take(&mut cur));
+                cur_rows = 0;
+            }
+            cur_rows += g.2.len();
+            cur.push(g);
+        }
+        if !cur.is_empty() {
+            mixed_blocks.push(cur);
+        }
+
+        let mut flatten_rows = 0usize;
+        let mut mixed_forward_ms = 0.0f64;
+        let mut mixed_embed_ms = 0.0f64;
+        let mut pad_tokens = 0u64;
+        let mut real_tokens = 0u64;
+        let mut batches = 0usize;
+        let mut cap_rows = 0usize; // encodings at the positional cap
+        let mut cap_batches = 0usize; // batches whose Smax == the cap
+        let mut cap_free_batch_rows: Vec<usize> = Vec::new();
+        let mut smax_seq: Vec<usize> = Vec::new();
+        for block in &mixed_blocks {
+            let texts: Vec<&str> = block
+                .iter()
+                .flat_map(|(.., chunks)| chunks.iter().map(String::as_str))
+                .collect();
+            let nb = texts.len();
+            flatten_rows += nb;
+            let mut encs: Vec<tokenizers::Encoding> = Vec::with_capacity(nb);
+            for t in &texts {
+                encs.push(mixed_tok.encode(*t, true).unwrap());
+            }
+            // embed()'s bucketing shape: stable length sort, EMBED_BATCH
+            // chunks, each padding to the chunk's longest row.
+            let mut sorted: Vec<&tokenizers::Encoding> = encs.iter().collect();
+            sorted.sort_by_key(|a| a.get_ids().len());
+            for chunk in sorted.chunks(crate::retrieval::embedding::EMBED_BATCH) {
+                let lens: Vec<usize> = chunk.iter().map(|e| e.get_ids().len()).collect();
+                let smax = *lens.iter().max().unwrap();
+                let sum: usize = lens.iter().sum();
+                pad_tokens += ((smax * lens.len()) - sum) as u64;
+                real_tokens += sum as u64;
+                batches += 1;
+                smax_seq.push(smax);
+                cap_rows += lens.iter().filter(|&&l| l == model_cap).count();
+                if smax == model_cap {
+                    cap_batches += 1;
+                } else {
+                    cap_free_batch_rows.push(lens.len());
+                }
+            }
+            // forward, pre-tokenized, embed()'s length-sorted batch shape
+            // (same methodology as the short-corpus forward line above).
+            let t0 = Instant::now();
+            let fw = mixed_embedder.forward_with_batch_retry(&sorted).unwrap();
+            mixed_forward_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(fw.iter().all(|v| !v.is_empty()));
+            // embed e2e over the same block texts (tokenize + sort + forward
+            // + pool) — the denominator shape of the short-corpus embed line.
+            let t0 = Instant::now();
+            let vectors = mixed_embedder.embed(&texts).unwrap();
+            mixed_embed_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(vectors.len(), nb);
+        }
+        assert!(
+            flatten_rows > MIXED_SHORT_ROWS + MIXED_LONG_ROWS,
+            "long rows must chunk into extra flatten rows"
+        );
+
+        // reindex e2e over the mixed corpus (the real function: chunk
+        // collection + embed + chunk-set writes; force, fresh repo).
+        let mut mixed_provider = crate::mcp::server::DefaultMemoryProvider::new(
+            mixed_repo,
+            crate::config::Config::default(),
+        );
+        mixed_provider.swap_embedder_for_test(Box::new(mixed_embedder));
+        let t0 = Instant::now();
+        let mixed_report = mixed_provider
+            .reindex_embeddings(None, true, false)
+            .unwrap();
+        let mixed_elapsed = t0.elapsed().as_secs_f64();
+        assert_eq!(
+            mixed_report.embedded,
+            MIXED_SHORT_ROWS + MIXED_LONG_ROWS,
+            "the mixed corpus must re-embed fully"
+        );
+
+        println!(
+            "── mixed long-doc form ({} memories → {flatten_rows} flatten chunk rows; \
+             >2000-char share {over_2000} = {:.1}% ≈ the real-library victim form) ──",
+            MIXED_SHORT_ROWS + MIXED_LONG_ROWS,
+            over_2000 as f64 / (MIXED_SHORT_ROWS + MIXED_LONG_ROWS) as f64 * 100.0
+        );
+        println!(
+            "  forward (pre-tokenized): {:8.3} ms/flatten-row",
+            mixed_forward_ms / flatten_rows as f64
+        );
+        println!(
+            "  embed e2e              : {:8.3} ms/flatten-row",
+            mixed_embed_ms / flatten_rows as f64
+        );
+        println!(
+            "  reindex e2e            : {:8.3} ms/memory ({:.1} rows/s, \
+             {} memories → {flatten_rows} flatten rows)",
+            mixed_elapsed * 1000.0 / (MIXED_SHORT_ROWS + MIXED_LONG_ROWS) as f64,
+            mixed_report.embedded as f64 / mixed_elapsed,
+            mixed_report.embedded
+        );
+        let embed_batch = crate::retrieval::embedding::EMBED_BATCH;
+        println!(
+            "  pad ratio Σ(Smax-len)/Σlen: {:.3} ({} pad / {} real tokens over \
+             {batches} batches of ≤{embed_batch} rows, reindex block shape) — the \
+             bucketing-second-stage gain upper bound",
+            pad_tokens as f64 / real_tokens as f64,
+            pad_tokens,
+            real_tokens,
+        );
+        println!(
+            "  batch composition: cap rows (len == {model_cap}) {cap_rows}, \
+             cap-triggered batches (Smax == cap) {cap_batches}/{batches}, \
+             cap-free batch row counts {cap_free_batch_rows:?}, \
+             Smax sequence {smax_seq:?}"
+        );
     }
 }
