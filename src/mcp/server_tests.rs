@@ -3390,13 +3390,15 @@ fn update_memory_wrong_type_field_reports() {
 #[test]
 fn update_memory_schema_declares_all_patch_fields() {
     // Anti-drift: the update_memory schema must declare EXACTLY the three
-    // fixed params plus every model field a patch can set — the lightweight
-    // stand-in for generating the schema from the models (schemars PoC said
-    // most MCP clients can't digest generated anyOf/$ref). Adding a model
-    // field without updating the schema turns this red: strict clients strip
-    // undeclared keys, which is the silent-empty-patch bug this contract
-    // fixed. Declaring a field the models don't have fails here too (typo
-    // guard — plain superset checking would miss it).
+    // fixed params plus every model field a patch can set. It is the one tool
+    // whose schema stays hand-written (the patch fields are serde(flatten)
+    // captured into a free-form map — JsonSchema has no struct fields to
+    // derive them from), so this cross-check against the models is its only
+    // field-level drift guard, on top of the tools-list snapshot. Adding a
+    // model field without updating the schema turns this red: strict clients
+    // strip undeclared keys, which is the silent-empty-patch bug this
+    // contract fixed. Declaring a field the models don't have fails here too
+    // (typo guard — plain superset checking would miss it).
     let tool = McpServer::list_tools()
         .into_iter()
         .find(|t| t.name == "update_memory")
@@ -3556,4 +3558,51 @@ fn update_memory_jsonrpc_undeclared_keys_reach_patch() {
         text.contains("empty patch"),
         "unexpected error text: {text}"
     );
+}
+
+/// Anti-drift snapshot: every tool's `inputSchema` in tools/list must match
+/// `snapshots/tool_input_schemas.json` byte-for-byte (modulo serde_json
+/// normalization). The 25 generated schemas are derived from the `*Input`
+/// structs — adding/renaming a field or editing a description attr turns this
+/// red and forces a deliberate snapshot update; the hand-written update_memory
+/// schema is snapshotted too, so its JSON cannot drift unnoticed either.
+#[test]
+fn tool_schemas_match_snapshot() {
+    let snapshot: serde_json::Value =
+        serde_json::from_str(include_str!("snapshots/tool_input_schemas.json"))
+            .expect("snapshot file parses");
+    let snapshot = snapshot
+        .as_object()
+        .expect("snapshot file is a JSON object keyed by tool name");
+
+    let mut schemas: std::collections::BTreeMap<&str, &serde_json::Value> =
+        std::collections::BTreeMap::new();
+    let tools = McpServer::list_tools();
+    for tool in tools.iter() {
+        if let Some(prev) = schemas.insert(&tool.name, &tool.input_schema) {
+            // confirm/reject_suggestion share SuggestionIdInput — both must
+            // serialize to the same schema, never silently overwrite.
+            assert_eq!(
+                prev, &tool.input_schema,
+                "tools sharing one Input struct must produce identical schemas"
+            );
+        }
+    }
+
+    // Bidirectional coverage: every tool must have a snapshot entry, and the
+    // snapshot must not carry stale entries for removed tools.
+    assert_eq!(
+        snapshot.len(),
+        schemas.len(),
+        "snapshot tool set must match list_tools tool set exactly"
+    );
+    for (name, schema) in &schemas {
+        let expected = snapshot
+            .get(*name)
+            .unwrap_or_else(|| panic!("snapshot missing tool {name:?}"));
+        assert_eq!(
+            *schema, expected,
+            "tools/list inputSchema for {name:?} drifted from the snapshot"
+        );
+    }
 }

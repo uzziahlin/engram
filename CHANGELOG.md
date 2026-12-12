@@ -5,6 +5,12 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.1] - 2026-12-12
+
+### Changed
+- **MCP list_tools 的 25 个工具 inputSchema 由 `*Input` struct 单一事实源生成**（schemars 1.2.3）——`server.rs` 手写 JSON 与 Input struct 的双事实源漂移风险面（设计文档 §2.2 认定的「加一个工具 6 处同步」成本）消掉第⑤处手写形态。生成形态经归一管线与手写**逐工具全等**（快照测试 26 工具双向覆盖 + 共享 struct 一致性断言）：根级 $schema/$defs/title/description 剥离、字段 format/title/default/minimum/maximum 归一、serde default 镜像经 x-default 机制显式声明后改名恢复、Option 的 nullable 合并、enum 走 extend 注入避免 anyOf/$ref（0.8 PoC 客户端兼容教训）。`update_memory` 为唯一手写例外（patch 字段经 serde(flatten) 进自由 Map 无 derive 来源，双重防漂移：例外注释 + 快照锁定）。MCP 协议输出零变化（集成 165 断言全过）；新依赖 schemars 1.2.3（MSRV 1.85+ 兼容，deny 四项 ok）。
+
+
 ## [0.20.0] - 2026-12-11
 
 > macOS performance: the system Accelerate framework backend (candle's `accelerate` feature) — reindex **74-76 → 122-124 rows/s (+65%)**, fused query latency nearly halved (8.6-18.4 → 4.5-9.7 ms), zero precision loss (golden band unchanged), zero new dynamic dependencies. Plus the int8-quantization prerequisite officially falsified and archived.

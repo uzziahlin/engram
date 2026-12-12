@@ -14,6 +14,7 @@ use crate::storage::MemoryRepository;
 use crate::storage::ScoredMemory;
 
 use anyhow::Result;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -40,6 +41,83 @@ macro_rules! dispatch_tool {
     };
 }
 
+/// Schema-only enum values for free `String` fields. `memory_type` and
+/// `feedback` stay plain `String` fields — dispatch/providers validate them at
+/// runtime — these consts only document the allowed values in tools/list via
+/// `#[schemars(extend("enum" = ...))]`.
+const MEMORY_TYPE_ENUM: &[&str] = &["episodic", "decision", "failure", "procedural"];
+const FEEDBACK_ENUM: &[&str] = &["useful", "irrelevant"];
+
+/// Generate the `inputSchema` for a tool from its `*Input` struct — the single
+/// source of truth for MCP tool schemas (was: hand-written JSON in
+/// `list_tools`, drifting from the structs it mirrored).
+///
+/// Schemars mirrors serde attrs faithfully, but its default output shape is
+/// not client-digestible (the schemars PoC found most MCP clients choke on
+/// anyOf/$ref) and carries keys the hand-written schemas never had. The
+/// normalizer strips or renames exactly those, so output stays compatible
+/// with the pre-schemars hand-written schemas (enforced by the snapshot test):
+/// - root `$schema`/`title`/`description` (type name + struct doc comment);
+/// - per-field `format` (`int64`/`float`/`uint`) and `title`;
+/// - unsigned lower bounds (`minimum: 0`) injected for usize/u8 fields;
+/// - serde-default mirroring into `default` — fields whose hand-written
+///   schema carried a `default` re-declare it via
+///   `#[schemars(extend("x-default" = ...))]`, renamed back below;
+/// - nullable merge on `Option` fields (`type: ["string", "null"]` becomes
+///   `"string"` — clients omit the field, they never send null).
+fn schema_for_input<T: JsonSchema>() -> serde_json::Value {
+    let value =
+        serde_json::to_value(schemars::schema_for!(T)).expect("input struct schema must serialize");
+    normalize_input_schema(value)
+}
+
+fn normalize_input_schema(mut v: serde_json::Value) -> serde_json::Value {
+    let Some(root) = v.as_object_mut() else {
+        panic!("input struct schema must be an object");
+    };
+    for key in ["$schema", "$defs", "title", "description"] {
+        root.remove(key);
+    }
+    let Some(properties) = root.get_mut("properties").and_then(|p| p.as_object_mut()) else {
+        return v;
+    };
+    for (_, prop) in properties.iter_mut() {
+        let Some(obj) = prop.as_object_mut() else {
+            continue;
+        };
+        obj.remove("format");
+        obj.remove("title");
+        obj.remove("default");
+        // Unsigned lower bounds (usize/u8); real constraints ride back in
+        // via `x-minimum`/`x-maximum` renames below.
+        obj.remove("minimum");
+        obj.remove("maximum");
+        for key in ["x-default", "x-minimum", "x-maximum"] {
+            if let Some(value) = obj.remove(key) {
+                obj.insert(key.trim_start_matches("x-").to_string(), value);
+            }
+        }
+        if let Some(serde_json::Value::Array(types)) = obj.get("type") {
+            let non_null: Vec<serde_json::Value> = types
+                .iter()
+                .filter(|t| t.as_str() != Some("null"))
+                .cloned()
+                .collect();
+            if non_null.len() == 1 {
+                obj.insert("type".into(), non_null[0].clone());
+            }
+        }
+    }
+    v
+}
+
+/// Schema-only `additionalProperties: false` for structs that advertise
+/// strictness in tools/list. The runtime stays lenient (serde ignores unknown
+/// keys) — only the published schema is strict.
+fn reject_unknown_keys(schema: &mut schemars::Schema) {
+    schema.insert("additionalProperties".into(), serde_json::json!(false));
+}
+
 /// Clamp a caller-supplied `limit` into 1..=1000. Unclamped values flowed
 /// straight into SQL LIMIT and result materialization (limit=1_000_000 kept
 /// every row in memory; `limit * 3` overflowed in debug builds).
@@ -55,60 +133,93 @@ fn clamp_days(days: i64) -> i64 {
 }
 
 /// mark_relevance tool input: agent feedback on a search result's usefulness.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct MarkRelevanceInput {
+    #[schemars(description = "Project identifier")]
     pub project_id: String,
+    #[schemars(extend("enum" = MEMORY_TYPE_ENUM))]
     pub memory_type: String,
+    #[schemars(description = "Memory id the feedback applies to")]
     pub id: String,
     /// "useful" bumps importance (+0.1), "irrelevant" drops it (-0.1).
+    #[schemars(
+        description = "useful = +0.1 importance, irrelevant = -0.1",
+        extend("enum" = FEEDBACK_ENUM)
+    )]
     pub feedback: String,
 }
 
 /// search_memory tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SearchMemoryInput {
+    #[schemars(
+        description = "Project identifier; '*' searches across all projects (global knowledge)"
+    )]
     project_id: String,
+    #[schemars(description = "Search query")]
     query: String,
     #[serde(default)]
+    #[schemars(
+        description = "Filter by memory type",
+        extend("enum" = MEMORY_TYPE_ENUM)
+    )]
     memory_type: Option<String>,
     /// None → `[retrieval].default_limit` from config.
     #[serde(default)]
+    #[schemars(description = "Max results (default: retrieval.default_limit)")]
     limit: Option<usize>,
     /// If non-empty, only memories carrying at least one of these tags.
     #[serde(default)]
+    #[schemars(description = "Only memories carrying any of these tags")]
     tags: Vec<String>,
     /// If set, only memories created before this unix timestamp.
     #[serde(default)]
+    #[schemars(description = "Only memories created before this unix timestamp")]
     before: Option<i64>,
 }
 
 /// get_memory tool input — fetch one memory's full record by id.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct GetMemoryInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
+    #[schemars(extend("enum" = MEMORY_TYPE_ENUM))]
     memory_type: String,
+    #[schemars(description = "Memory id (from search_memory results)")]
     id: String,
 }
 
 /// related_files tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RelatedFilesInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
+    #[schemars(description = "File name/path to find related memories for")]
     file: String,
 }
 
 /// timeline tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(transform = reject_unknown_keys)]
 pub struct TimelineInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
     #[serde(default = "default_days")]
+    #[schemars(description = "Number of days to look back", extend("x-default" = 7))]
     days: i64,
     /// Optional filter: count only this memory type. The other per-type
     /// counts stay 0 so the response shape never changes with filtering.
     #[serde(default)]
+    #[schemars(
+        description = "Only count this memory type; the other per-type counts stay 0",
+        extend("enum" = MEMORY_TYPE_ENUM)
+    )]
     memory_type: Option<String>,
     /// Optional window end as an absolute unix timestamp (exclusive).
     #[serde(default)]
+    #[schemars(
+        description = "Window end as an absolute unix timestamp (exclusive); omitted means now"
+    )]
     until: Option<i64>,
 }
 
@@ -117,90 +228,124 @@ fn default_days() -> i64 {
 }
 
 /// recent_failures tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RecentFailuresInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
     #[serde(default)]
+    #[schemars(
+        description = "Optional full-text filter matched against failure text (incident, root_cause, fix, prevention) — NOT a structured 'service' field"
+    )]
     service: Option<String>,
     /// None → `[retrieval].default_limit` from config.
     #[serde(default)]
+    #[schemars(description = "Max results", extend("x-default" = 10))]
     limit: Option<usize>,
 }
 
 /// architectural_decisions tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ArchitecturalDecisionsInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
     #[serde(default)]
-    topic: Option<String>,
+    #[schemars(description = "Filter by topic keyword")]
+    pub topic: Option<String>,
     /// None → `[retrieval].default_limit` from config.
     #[serde(default)]
-    limit: Option<usize>,
+    #[schemars(description = "Max results", extend("x-default" = 10))]
+    pub limit: Option<usize>,
     /// Superseded decisions are history: excluded unless explicitly requested.
     #[serde(default)]
-    include_superseded: bool,
+    #[schemars(
+        description = "Also include decisions replaced by a newer one (default false)",
+        extend("x-default" = false)
+    )]
+    pub include_superseded: bool,
 }
 
 /// query_stats tool input — retrieval feedback aggregated by query string.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct QueryStatsInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
     #[serde(default = "default_days")]
+    #[schemars(description = "Number of days to look back", extend("x-default" = 7))]
     days: i64,
     /// None → `[retrieval].default_limit` from config.
     #[serde(default)]
+    #[schemars(description = "Max distinct queries", extend("x-default" = 10))]
     limit: Option<usize>,
 }
 
 /// session_brief tool input — one-call context assembly for session start.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SessionBriefInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
     /// Optional focus topic: also runs a search and includes the top hits.
     #[serde(default)]
+    #[schemars(description = "Optional task/topic: also returns the top search hits for it")]
     pub focus: Option<String>,
 }
 
 /// reflect tool input — scan a project's active failures for recurring tags and
 /// propose preventive rules.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ReflectInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
     /// Dry-run by default; `true` persists proposals as pending suggestions.
     #[serde(default)]
+    #[schemars(
+        description = "false (default) = preview only; true = persist proposals as pending",
+        extend("x-default" = false)
+    )]
     apply: bool,
     /// Override `[reflection].min_occurrences`; `None` uses the configured default.
     #[serde(default)]
+    #[schemars(description = "Override [reflection].min_occurrences threshold")]
     min_occurrences: Option<usize>,
 }
 
 /// list_suggestions tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListSuggestionsInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
 }
 
 /// confirm_suggestion / reject_suggestion tool input (shared shape).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct SuggestionIdInput {
+    #[schemars(description = "Project identifier (required)")]
     project_id: String,
+    #[schemars(description = "Suggestion id (from list_suggestions)")]
     id: String,
 }
 
 /// create_episodic tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateEpisodicInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(description = "Session identifier")]
     pub session_id: String,
+    #[schemars(description = "Brief summary of what happened")]
     pub summary: String,
+    #[schemars(description = "Detailed description")]
     pub content: String,
     #[serde(default)]
+    #[schemars(description = "Files affected")]
     pub files_touched: Vec<String>,
     #[serde(default)]
+    #[schemars(description = "Related commit hashes")]
     pub related_commits: Vec<String>,
     #[serde(default = "default_importance")]
+    #[schemars(description = "Importance score 0-1 (default 0.5)")]
     pub importance: f32,
     #[serde(default)]
+    #[schemars(description = "Tags for categorization")]
     pub tags: Vec<String>,
 }
 
@@ -209,37 +354,53 @@ fn default_importance() -> f32 {
 }
 
 /// create_decision tool input.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct CreateDecisionInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(description = "Decision title")]
     pub title: String,
+    #[schemars(description = "Context and background")]
     pub context: String,
+    #[schemars(description = "Why this decision was made")]
     pub rationale: String,
+    #[schemars(description = "Tradeoffs considered")]
     pub tradeoffs: String,
     #[serde(default)]
+    #[schemars(description = "Related files")]
     pub related_files: Vec<String>,
     #[serde(default)]
+    #[schemars(description = "Tags for categorization")]
     pub tags: Vec<String>,
     /// Ranking signal (0..=1, default 0.5).
     #[serde(default)]
+    #[schemars(description = "Ranking signal 0-1 (default 0.5)")]
     pub importance: Option<f32>,
     /// Id of the decision this one replaces (supersede chain): the old
     /// decision stays searchable as history but is flagged and downranked.
     #[serde(default)]
+    #[schemars(description = "Id of the decision this one replaces (starts a supersede chain)")]
     pub supersedes: Option<String>,
 }
 
 /// create_failure tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateFailureInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(description = "What happened")]
     pub incident: String,
+    #[schemars(description = "Root cause analysis")]
     pub root_cause: String,
+    #[schemars(description = "How it was fixed")]
     pub fix: String,
+    #[schemars(description = "How to prevent recurrence")]
     pub prevention: String,
     #[serde(default = "default_severity")]
+    #[schemars(description = "Severity 1-5 (default 3)")]
     pub severity: u8,
     #[serde(default)]
+    #[schemars(description = "Tags for categorization")]
     pub tags: Vec<String>,
 }
 
@@ -248,28 +409,41 @@ fn default_severity() -> u8 {
 }
 
 /// create_procedural tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateProceduralInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(description = "Name of the workflow")]
     pub workflow_name: String,
+    #[schemars(description = "Step-by-step instructions")]
     pub steps: Vec<String>,
     #[serde(default)]
+    #[schemars(description = "Tools used in this workflow")]
     pub related_tools: Vec<String>,
     #[serde(default)]
+    #[schemars(description = "Tags for categorization")]
     pub tags: Vec<String>,
     /// Ranking signal (0..=1, default 0.5).
     #[serde(default)]
+    #[schemars(
+        description = "Ranking signal (default 0.5; core conventions ≥0.7)",
+        extend("x-minimum" = 0.0, "x-maximum" = 1.0)
+    )]
     pub importance: Option<f32>,
 }
 
 /// ingest_commits tool input — auto-generate memories from git history.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct IngestCommitsInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(description = "Path to the git repository")]
     pub repo_path: String,
     #[serde(default = "default_ingest_count")]
+    #[schemars(description = "Number of recent commits to ingest (default 20)")]
     pub count: usize,
     #[serde(default)]
+    #[schemars(description = "Optional session identifier")]
     pub session_id: Option<String>,
 }
 
@@ -278,15 +452,19 @@ fn default_ingest_count() -> usize {
 }
 
 /// collect_sources tool input — gather bootstrap evidence from an existing project.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct CollectSourcesInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(description = "Path to the project root (git optional)")]
     pub repo_path: String,
     /// Comma-separated dimension list ("git,decisions"). None/empty → all.
     #[serde(default)]
+    #[schemars(description = "Comma-separated: git,decisions,failures,workflow (default: all)")]
     pub dimensions: Option<String>,
     /// How many recent commits to walk for the git dimension.
     #[serde(default = "default_collect_commits")]
+    #[schemars(description = "Max commits to walk for the git dimension (default 200)")]
     pub max_commits: usize,
 }
 
@@ -295,23 +473,37 @@ fn default_collect_commits() -> usize {
 }
 
 /// forget_memory tool input — soft-delete (archive) one memory.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ForgetMemoryInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(extend("enum" = MEMORY_TYPE_ENUM))]
     pub memory_type: String,
+    #[schemars(description = "Memory id to archive")]
     pub id: String,
 }
 
 /// restore_memory tool input — un-archive one memory.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct RestoreMemoryInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
+    #[schemars(extend("enum" = MEMORY_TYPE_ENUM))]
     pub memory_type: String,
+    #[schemars(description = "Memory id to restore")]
     pub id: String,
 }
 
 /// update_memory tool input — patch selected fields of one memory.
 /// All keys other than the three below are captured into `patch`.
+///
+/// Schema exception: this is the ONE tool whose `inputSchema` stays
+/// hand-written in `list_tools`. The patch fields are captured by
+/// `#[serde(flatten)]` into a free-form map — they are not struct fields, so
+/// there is nothing for JsonSchema to derive them from. The hand-written
+/// schema remains their single source of truth; the snapshot test keeps it
+/// honest (update_memory_schema_declares_all_patch_fields cross-checks it
+/// against the models).
 #[derive(Debug, Deserialize)]
 pub struct UpdateMemoryInput {
     pub project_id: String,
@@ -322,49 +514,73 @@ pub struct UpdateMemoryInput {
 }
 
 /// forget_batch tool input — archive memories matching tags/before. Dry-run by default.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ForgetBatchInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
     #[serde(default)]
+    #[schemars(description = "Omit for all types", extend("enum" = MEMORY_TYPE_ENUM))]
     pub memory_type: Option<String>,
     #[serde(default)]
+    #[schemars(description = "Archive memories carrying ANY of these tags")]
     pub tags: Vec<String>,
     #[serde(default)]
+    #[schemars(description = "Archive memories created before this unix timestamp")]
     pub before: Option<i64>,
     #[serde(default)]
+    #[schemars(
+        description = "false (default) = dry-run; true = archive",
+        extend("x-default" = false)
+    )]
     pub apply: bool,
 }
 
 /// list_archived tool input.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ListArchivedInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
     #[serde(default)]
+    #[schemars(description = "Omit for all types", extend("enum" = MEMORY_TYPE_ENUM))]
     pub memory_type: Option<String>,
     /// None → `[retrieval].default_limit` from config.
     #[serde(default)]
+    #[schemars(description = "Max results per type", extend("x-default" = 10))]
     pub limit: Option<usize>,
 }
 
 /// consolidate_memories tool input — dedup. Dry-run by default.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ConsolidateInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
     #[serde(default)]
+    #[schemars(description = "Omit for all types", extend("enum" = MEMORY_TYPE_ENUM))]
     pub memory_type: Option<String>,
     #[serde(default)]
+    #[schemars(
+        description = "Also group near-duplicates (Jaccard)",
+        extend("x-default" = false)
+    )]
     pub include_near_dup: bool,
     #[serde(default)]
+    #[schemars(
+        description = "false (default) = report only; true = archive duplicates",
+        extend("x-default" = false)
+    )]
     pub apply: bool,
 }
 
 /// distill_backlog tool input — the distill loop's material list: raw
 /// session-import memories awaiting distillation, oldest first.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(transform = reject_unknown_keys)]
 pub struct DistillBacklogInput {
+    #[schemars(description = "Project identifier (required)")]
     pub project_id: String,
     /// None → 10; clamped into 1..=50.
     #[serde(default)]
+    #[schemars(description = "Max entries returned (default 10, clamped 1..=50)")]
     pub limit: Option<usize>,
 }
 
@@ -2274,251 +2490,96 @@ impl McpServer {
             ToolDefinition {
                 name: "search_memory".into(),
                 description: "Search all memory types via BM25 full-text search. Results carry each memory's full payload (e.g. a failure's root_cause/fix/prevention) — no follow-up fetch needed. Ranking blends relevance, recency, importance, and type priors; intent keywords adjust weights but never exclude types.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier; '*' searches across all projects (global knowledge)" },
-                        "query": { "type": "string", "description": "Search query" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"], "description": "Filter by memory type" },
-                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Only memories carrying any of these tags" },
-                        "before": { "type": "integer", "description": "Only memories created before this unix timestamp" },
-                        "limit": { "type": "integer", "description": "Max results (default: retrieval.default_limit)" },
-                    },
-                    "required": ["project_id", "query"],
-                }),
+                input_schema: schema_for_input::<SearchMemoryInput>(),
             },
             ToolDefinition {
                 name: "get_memory".into(),
                 description: "Fetch one memory's complete record by id and type — every stored field, including archived-relevant metadata and full structured content.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"] },
-                        "id": { "type": "string", "description": "Memory id (from search_memory results)" },
-                    },
-                    "required": ["project_id", "memory_type", "id"],
-                }),
+                input_schema: schema_for_input::<GetMemoryInput>(),
             },
             ToolDefinition {
                 name: "related_files".into(),
                 description: "Find memories that touch a specific file (via the relationship graph). Each result carries memory_type, id, and a summary — usable directly with get_memory. Run before modifying a file to surface prior work, decisions, and failures involving it.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "file": { "type": "string", "description": "File name/path to find related memories for" },
-                    },
-                    "required": ["project_id", "file"],
-                }),
+                input_schema: schema_for_input::<RelatedFilesInput>(),
             },
             ToolDefinition {
                 name: "timeline".into(),
                 description: "Get a timeline of memory activity for a project: per-UTC-day counts across all four memory types (episodic, decision, failure, procedural) over the past N days. Archived memories are excluded. Optional memory_type counts a single type (the other per-type counts stay 0); optional until bounds the window's end with an absolute unix timestamp.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "days": { "type": "integer", "description": "Number of days to look back", "default": 7 },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"], "description": "Only count this memory type; the other per-type counts stay 0" },
-                        "until": { "type": "integer", "description": "Window end as an absolute unix timestamp (exclusive); omitted means now" },
-                    },
-                    "required": ["project_id"],
-                    "additionalProperties": false,
-                }),
+                input_schema: schema_for_input::<TimelineInput>(),
             },
             ToolDefinition {
                 name: "recent_failures".into(),
                 description: "Get recent failure memories for a project".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "service": { "type": "string", "description": "Optional full-text filter matched against failure text (incident, root_cause, fix, prevention) — NOT a structured 'service' field" },
-                        "limit": { "type": "integer", "description": "Max results", "default": 10 },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<RecentFailuresInput>(),
             },
             ToolDefinition {
                 name: "query_stats".into(),
                 description: "Aggregate past search queries by frequency and average hit count — surfaces which queries are common and which return few results (retrieval feedback)".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "days": { "type": "integer", "description": "Number of days to look back", "default": 7 },
-                        "limit": { "type": "integer", "description": "Max distinct queries", "default": 10 },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<QueryStatsInput>(),
             },
             ToolDefinition {
                 name: "session_brief".into(),
                 description: "One-call context assembly for session start: the project's key decisions, recent failures, active procedures, and pending reflection suggestions — rendered as a compact text brief plus structured sections, within the memory token budget. Call this at the start of a session instead of guessing which searches to run; pass `focus` to also include top search hits for the task at hand.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "focus": { "type": "string", "description": "Optional task/topic: also returns the top search hits for it" },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<SessionBriefInput>(),
             },
             ToolDefinition {
                 name: "architectural_decisions".into(),
                 description: "Get architectural decision memories for a project. Current decisions by default — superseded (replaced) decisions only appear with include_superseded=true, marked with superseded_by.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "topic": { "type": "string", "description": "Filter by topic keyword" },
-                        "limit": { "type": "integer", "description": "Max results", "default": 10 },
-                        "include_superseded": { "type": "boolean", "description": "Also include decisions replaced by a newer one (default false)", "default": false },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<ArchitecturalDecisionsInput>(),
             },
             ToolDefinition {
                 name: "distill_backlog".into(),
                 description: "List the raw session-import memories awaiting distillation, ordered oldest first with a per-item signal overview (age, error/file counts, content preview). This is the material-picking entry point of the engram.distill prompt: take items from the top (longest rotting), get_memory each for the full transcript dump, distill into typed memories, then forget the raw ones. Distilled memories (tagged 'distilled') never appear here — the total reaching 0 means the loop is closed.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "limit": { "type": "integer", "description": "Max entries returned (default 10, clamped 1..=50)" },
-                    },
-                    "required": ["project_id"],
-                    "additionalProperties": false,
-                }),
+                input_schema: schema_for_input::<DistillBacklogInput>(),
             },
             // ─── Write Tools ─────────────────────────────────────────
             ToolDefinition {
                 name: "create_episodic".into(),
                 description: "Create an episodic memory recording a task, debugging session, refactor, migration, deployment, or feature implementation".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "session_id": { "type": "string", "description": "Session identifier" },
-                        "summary": { "type": "string", "description": "Brief summary of what happened" },
-                        "content": { "type": "string", "description": "Detailed description" },
-                        "files_touched": { "type": "array", "items": { "type": "string" }, "description": "Files affected" },
-                        "related_commits": { "type": "array", "items": { "type": "string" }, "description": "Related commit hashes" },
-                        "importance": { "type": "number", "description": "Importance score 0-1 (default 0.5)" },
-                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags for categorization" },
-                    },
-                    "required": ["project_id", "session_id", "summary", "content"],
-                }),
+                input_schema: schema_for_input::<CreateEpisodicInput>(),
             },
             ToolDefinition {
                 name: "create_decision".into(),
                 description: "Record an architectural or design decision with rationale and tradeoffs. When this decision REPLACES an earlier one, pass that decision's id as `supersedes` — the old record stays searchable as history but is flagged and downranked.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "title": { "type": "string", "description": "Decision title" },
-                        "context": { "type": "string", "description": "Context and background" },
-                        "rationale": { "type": "string", "description": "Why this decision was made" },
-                        "tradeoffs": { "type": "string", "description": "Tradeoffs considered" },
-                        "related_files": { "type": "array", "items": { "type": "string" }, "description": "Related files" },
-                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags for categorization" },
-                        "importance": { "type": "number", "description": "Ranking signal 0-1 (default 0.5)" },
-                        "supersedes": { "type": "string", "description": "Id of the decision this one replaces (starts a supersede chain)" },
-                    },
-                    "required": ["project_id", "title", "context", "rationale", "tradeoffs"],
-                }),
+                input_schema: schema_for_input::<CreateDecisionInput>(),
             },
             ToolDefinition {
                 name: "create_failure".into(),
                 description: "Record a failure, incident, or bug with root cause analysis and prevention measures".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "incident": { "type": "string", "description": "What happened" },
-                        "root_cause": { "type": "string", "description": "Root cause analysis" },
-                        "fix": { "type": "string", "description": "How it was fixed" },
-                        "prevention": { "type": "string", "description": "How to prevent recurrence" },
-                        "severity": { "type": "integer", "description": "Severity 1-5 (default 3)" },
-                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags for categorization" },
-                    },
-                    "required": ["project_id", "incident", "root_cause", "fix", "prevention"],
-                }),
+                input_schema: schema_for_input::<CreateFailureInput>(),
             },
             ToolDefinition {
                 name: "create_procedural".into(),
                 description: "Record a workflow, process, or coding convention with step-by-step instructions".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "workflow_name": { "type": "string", "description": "Name of the workflow" },
-                        "steps": { "type": "array", "items": { "type": "string" }, "description": "Step-by-step instructions" },
-                        "related_tools": { "type": "array", "items": { "type": "string" }, "description": "Tools used in this workflow" },
-                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Tags for categorization" },
-                        "importance": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Ranking signal (default 0.5; core conventions ≥0.7)" },
-                    },
-                    "required": ["project_id", "workflow_name", "steps"],
-                }),
+                input_schema: schema_for_input::<CreateProceduralInput>(),
             },
             ToolDefinition {
                 name: "ingest_commits".into(),
                 description: "Auto-generate episodic memories from recent git commits in a repository".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "repo_path": { "type": "string", "description": "Path to the git repository" },
-                        "count": { "type": "integer", "description": "Number of recent commits to ingest (default 20)" },
-                        "session_id": { "type": "string", "description": "Optional session identifier" },
-                    },
-                    "required": ["project_id", "repo_path"],
-                }),
+                input_schema: schema_for_input::<IngestCommitsInput>(),
             },
             ToolDefinition {
                 name: "collect_sources".into(),
                 description: "Gather structured evidence (git themes, docs, decisions, failures, workflows) from an existing project for memory bootstrap. Returns raw material only — does not write memories. Pair with the `engram.bootstrap` prompt.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "repo_path": { "type": "string", "description": "Path to the project root (git optional)" },
-                        "dimensions": { "type": "string", "description": "Comma-separated: git,decisions,failures,workflow (default: all)" },
-                        "max_commits": { "type": "integer", "description": "Max commits to walk for the git dimension (default 200)" },
-                    },
-                    "required": ["project_id", "repo_path"],
-                }),
+                input_schema: schema_for_input::<CollectSourcesInput>(),
             },
             ToolDefinition {
                 name: "forget_memory".into(),
                 description: "Soft-delete (archive) a memory by id. Reversible via restore_memory.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"] },
-                        "id": { "type": "string", "description": "Memory id to archive" },
-                    },
-                    "required": ["project_id", "memory_type", "id"],
-                }),
+                input_schema: schema_for_input::<ForgetMemoryInput>(),
             },
             ToolDefinition {
                 name: "restore_memory".into(),
                 description: "Un-archive a previously forgotten memory by id.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"] },
-                        "id": { "type": "string", "description": "Memory id to restore" },
-                    },
-                    "required": ["project_id", "memory_type", "id"],
-                }),
+                input_schema: schema_for_input::<RestoreMemoryInput>(),
             },
             ToolDefinition {
                 name: "update_memory".into(),
+                // Hand-written schema exception: the patch fields are
+                // captured by serde(flatten) into a free-form map on
+                // UpdateMemoryInput, so JsonSchema has no struct fields to
+                // derive them from — this JSON stays their single source of
+                // truth (see the struct's doc comment).
                 description: "Patch fields of an existing memory (correction). Pass ONLY the fields to change (plus project_id/memory_type/id) — omitted fields keep their current value. Fields that do not apply to the target memory_type are ignored and reported in the response's `ignored` map with a reason; `applied` echoes every field that was actually written, so no follow-up get_memory is needed to verify. id/project_id/created_at/updated_at are server-managed and never changed. An empty patch — or one whose keys are all protected or belong to another memory_type — is an error, never a silent success. Patchable fields by type — episodic: session_id, summary, content, files_touched, related_commits; decision: title, context, rationale, tradeoffs, related_files, superseded_by; failure: incident, root_cause, fix, prevention, severity; procedural: workflow_name, steps, related_tools; importance (0-1) applies to episodic/decision/procedural (failure has no importance — severity is its ranking signal); tags applies to all types.".into(),
                 input_schema: serde_json::json!({
                     "type": "object",
@@ -2556,107 +2617,43 @@ impl McpServer {
             ToolDefinition {
                 name: "mark_relevance".into(),
                 description: "Give feedback on a search result: 'useful' raises its ranking importance (+0.1, also counted as adopted), 'irrelevant' lowers it (-0.1). The normal flow IS search → get_memory → mark_relevance — reading a result does NOT cool down feedback. One feedback per memory per 24h (either direction): a repeat inside the window returns status \"cooldown\" and changes nothing. Call this after reading a result that helped (or didn't) — it tunes future rankings.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"] },
-                        "id": { "type": "string", "description": "Memory id the feedback applies to" },
-                        "feedback": { "type": "string", "enum": ["useful", "irrelevant"], "description": "useful = +0.1 importance, irrelevant = -0.1" },
-                    },
-                    "required": ["project_id", "memory_type", "id", "feedback"],
-                }),
+                input_schema: schema_for_input::<MarkRelevanceInput>(),
             },
             ToolDefinition {
                 name: "forget_batch".into(),
                 description: "Archive memories matching tags and/or a before-timestamp. Dry-run by default (apply=true to archive).".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"], "description": "Omit for all types" },
-                        "tags": { "type": "array", "items": { "type": "string" }, "description": "Archive memories carrying ANY of these tags" },
-                        "before": { "type": "integer", "description": "Archive memories created before this unix timestamp" },
-                        "apply": { "type": "boolean", "description": "false (default) = dry-run; true = archive", "default": false },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<ForgetBatchInput>(),
             },
             ToolDefinition {
                 name: "list_archived".into(),
                 description: "List archived (soft-deleted) memories for audit or restore.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"], "description": "Omit for all types" },
-                        "limit": { "type": "integer", "description": "Max results per type", "default": 10 },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<ListArchivedInput>(),
             },
             ToolDefinition {
                 name: "consolidate_memories".into(),
                 description: "Find duplicate memories (exact by default; include_near_dup for fuzzy). Dry-run by default; apply=true archives duplicates keeping the earliest.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "memory_type": { "type": "string", "enum": ["episodic", "decision", "failure", "procedural"], "description": "Omit for all types" },
-                        "include_near_dup": { "type": "boolean", "description": "Also group near-duplicates (Jaccard)", "default": false },
-                        "apply": { "type": "boolean", "description": "false (default) = report only; true = archive duplicates", "default": false },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<ConsolidateInput>(),
             },
             // ─── Reflection Tools ───────────────────────────────────
             ToolDefinition {
                 name: "reflect".into(),
                 description: "Scan active failures for recurring tags and propose preventive procedural rules. Dry-run by default (apply=false); persisted proposals stay invisible to search until confirmed.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "apply": { "type": "boolean", "description": "false (default) = preview only; true = persist proposals as pending", "default": false },
-                        "min_occurrences": { "type": "integer", "description": "Override [reflection].min_occurrences threshold" },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<ReflectInput>(),
             },
             ToolDefinition {
                 name: "list_suggestions".into(),
                 description: "List pending reflection proposals (draft preventive rules distilled from recurring failures) awaiting confirmation.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                    },
-                    "required": ["project_id"],
-                }),
+                input_schema: schema_for_input::<ListSuggestionsInput>(),
             },
             ToolDefinition {
                 name: "confirm_suggestion".into(),
                 description: "Confirm a pending reflection proposal: promote it into a searchable procedural memory.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "id": { "type": "string", "description": "Suggestion id (from list_suggestions)" },
-                    },
-                    "required": ["project_id", "id"],
-                }),
+                input_schema: schema_for_input::<SuggestionIdInput>(),
             },
             ToolDefinition {
                 name: "reject_suggestion".into(),
                 description: "Reject a pending reflection proposal: discard it without creating a procedural memory.".into(),
-                input_schema: serde_json::json!({
-                    "type": "object",
-                    "properties": {
-                        "project_id": { "type": "string", "description": "Project identifier (required)" },
-                        "id": { "type": "string", "description": "Suggestion id (from list_suggestions)" },
-                    },
-                    "required": ["project_id", "id"],
-                }),
+                input_schema: schema_for_input::<SuggestionIdInput>(),
             },
         ]
     }

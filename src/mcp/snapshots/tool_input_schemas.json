@@ -1,0 +1,858 @@
+{
+  "architectural_decisions": {
+    "properties": {
+      "include_superseded": {
+        "default": false,
+        "description": "Also include decisions replaced by a newer one (default false)",
+        "type": "boolean"
+      },
+      "limit": {
+        "default": 10,
+        "description": "Max results",
+        "type": "integer"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "topic": {
+        "description": "Filter by topic keyword",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "collect_sources": {
+    "properties": {
+      "dimensions": {
+        "description": "Comma-separated: git,decisions,failures,workflow (default: all)",
+        "type": "string"
+      },
+      "max_commits": {
+        "description": "Max commits to walk for the git dimension (default 200)",
+        "type": "integer"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Path to the project root (git optional)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "confirm_suggestion": {
+    "properties": {
+      "id": {
+        "description": "Suggestion id (from list_suggestions)",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "id"
+    ],
+    "type": "object"
+  },
+  "consolidate_memories": {
+    "properties": {
+      "apply": {
+        "default": false,
+        "description": "false (default) = report only; true = archive duplicates",
+        "type": "boolean"
+      },
+      "include_near_dup": {
+        "default": false,
+        "description": "Also group near-duplicates (Jaccard)",
+        "type": "boolean"
+      },
+      "memory_type": {
+        "description": "Omit for all types",
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "create_decision": {
+    "properties": {
+      "context": {
+        "description": "Context and background",
+        "type": "string"
+      },
+      "importance": {
+        "description": "Ranking signal 0-1 (default 0.5)",
+        "type": "number"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "rationale": {
+        "description": "Why this decision was made",
+        "type": "string"
+      },
+      "related_files": {
+        "description": "Related files",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "supersedes": {
+        "description": "Id of the decision this one replaces (starts a supersede chain)",
+        "type": "string"
+      },
+      "tags": {
+        "description": "Tags for categorization",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "title": {
+        "description": "Decision title",
+        "type": "string"
+      },
+      "tradeoffs": {
+        "description": "Tradeoffs considered",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "title",
+      "context",
+      "rationale",
+      "tradeoffs"
+    ],
+    "type": "object"
+  },
+  "create_episodic": {
+    "properties": {
+      "content": {
+        "description": "Detailed description",
+        "type": "string"
+      },
+      "files_touched": {
+        "description": "Files affected",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "importance": {
+        "description": "Importance score 0-1 (default 0.5)",
+        "type": "number"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "related_commits": {
+        "description": "Related commit hashes",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "session_id": {
+        "description": "Session identifier",
+        "type": "string"
+      },
+      "summary": {
+        "description": "Brief summary of what happened",
+        "type": "string"
+      },
+      "tags": {
+        "description": "Tags for categorization",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "project_id",
+      "session_id",
+      "summary",
+      "content"
+    ],
+    "type": "object"
+  },
+  "create_failure": {
+    "properties": {
+      "fix": {
+        "description": "How it was fixed",
+        "type": "string"
+      },
+      "incident": {
+        "description": "What happened",
+        "type": "string"
+      },
+      "prevention": {
+        "description": "How to prevent recurrence",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "root_cause": {
+        "description": "Root cause analysis",
+        "type": "string"
+      },
+      "severity": {
+        "description": "Severity 1-5 (default 3)",
+        "type": "integer"
+      },
+      "tags": {
+        "description": "Tags for categorization",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "project_id",
+      "incident",
+      "root_cause",
+      "fix",
+      "prevention"
+    ],
+    "type": "object"
+  },
+  "create_procedural": {
+    "properties": {
+      "importance": {
+        "description": "Ranking signal (default 0.5; core conventions ≥0.7)",
+        "maximum": 1.0,
+        "minimum": 0.0,
+        "type": "number"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "related_tools": {
+        "description": "Tools used in this workflow",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "steps": {
+        "description": "Step-by-step instructions",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "tags": {
+        "description": "Tags for categorization",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "workflow_name": {
+        "description": "Name of the workflow",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "workflow_name",
+      "steps"
+    ],
+    "type": "object"
+  },
+  "distill_backlog": {
+    "additionalProperties": false,
+    "properties": {
+      "limit": {
+        "description": "Max entries returned (default 10, clamped 1..=50)",
+        "type": "integer"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "forget_batch": {
+    "properties": {
+      "apply": {
+        "default": false,
+        "description": "false (default) = dry-run; true = archive",
+        "type": "boolean"
+      },
+      "before": {
+        "description": "Archive memories created before this unix timestamp",
+        "type": "integer"
+      },
+      "memory_type": {
+        "description": "Omit for all types",
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "tags": {
+        "description": "Archive memories carrying ANY of these tags",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "forget_memory": {
+    "properties": {
+      "id": {
+        "description": "Memory id to archive",
+        "type": "string"
+      },
+      "memory_type": {
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "memory_type",
+      "id"
+    ],
+    "type": "object"
+  },
+  "get_memory": {
+    "properties": {
+      "id": {
+        "description": "Memory id (from search_memory results)",
+        "type": "string"
+      },
+      "memory_type": {
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "memory_type",
+      "id"
+    ],
+    "type": "object"
+  },
+  "ingest_commits": {
+    "properties": {
+      "count": {
+        "description": "Number of recent commits to ingest (default 20)",
+        "type": "integer"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "repo_path": {
+        "description": "Path to the git repository",
+        "type": "string"
+      },
+      "session_id": {
+        "description": "Optional session identifier",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "list_archived": {
+    "properties": {
+      "limit": {
+        "default": 10,
+        "description": "Max results per type",
+        "type": "integer"
+      },
+      "memory_type": {
+        "description": "Omit for all types",
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "list_suggestions": {
+    "properties": {
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "mark_relevance": {
+    "properties": {
+      "feedback": {
+        "description": "useful = +0.1 importance, irrelevant = -0.1",
+        "enum": [
+          "useful",
+          "irrelevant"
+        ],
+        "type": "string"
+      },
+      "id": {
+        "description": "Memory id the feedback applies to",
+        "type": "string"
+      },
+      "memory_type": {
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "memory_type",
+      "id",
+      "feedback"
+    ],
+    "type": "object"
+  },
+  "query_stats": {
+    "properties": {
+      "days": {
+        "default": 7,
+        "description": "Number of days to look back",
+        "type": "integer"
+      },
+      "limit": {
+        "default": 10,
+        "description": "Max distinct queries",
+        "type": "integer"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "recent_failures": {
+    "properties": {
+      "limit": {
+        "default": 10,
+        "description": "Max results",
+        "type": "integer"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "service": {
+        "description": "Optional full-text filter matched against failure text (incident, root_cause, fix, prevention) — NOT a structured 'service' field",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "reflect": {
+    "properties": {
+      "apply": {
+        "default": false,
+        "description": "false (default) = preview only; true = persist proposals as pending",
+        "type": "boolean"
+      },
+      "min_occurrences": {
+        "description": "Override [reflection].min_occurrences threshold",
+        "type": "integer"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "reject_suggestion": {
+    "properties": {
+      "id": {
+        "description": "Suggestion id (from list_suggestions)",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "id"
+    ],
+    "type": "object"
+  },
+  "related_files": {
+    "properties": {
+      "file": {
+        "description": "File name/path to find related memories for",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "file"
+    ],
+    "type": "object"
+  },
+  "restore_memory": {
+    "properties": {
+      "id": {
+        "description": "Memory id to restore",
+        "type": "string"
+      },
+      "memory_type": {
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "memory_type",
+      "id"
+    ],
+    "type": "object"
+  },
+  "search_memory": {
+    "properties": {
+      "before": {
+        "description": "Only memories created before this unix timestamp",
+        "type": "integer"
+      },
+      "limit": {
+        "description": "Max results (default: retrieval.default_limit)",
+        "type": "integer"
+      },
+      "memory_type": {
+        "description": "Filter by memory type",
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier; '*' searches across all projects (global knowledge)",
+        "type": "string"
+      },
+      "query": {
+        "description": "Search query",
+        "type": "string"
+      },
+      "tags": {
+        "description": "Only memories carrying any of these tags",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      }
+    },
+    "required": [
+      "project_id",
+      "query"
+    ],
+    "type": "object"
+  },
+  "session_brief": {
+    "properties": {
+      "focus": {
+        "description": "Optional task/topic: also returns the top search hits for it",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "timeline": {
+    "additionalProperties": false,
+    "properties": {
+      "days": {
+        "default": 7,
+        "description": "Number of days to look back",
+        "type": "integer"
+      },
+      "memory_type": {
+        "description": "Only count this memory type; the other per-type counts stay 0",
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "until": {
+        "description": "Window end as an absolute unix timestamp (exclusive); omitted means now",
+        "type": "integer"
+      }
+    },
+    "required": [
+      "project_id"
+    ],
+    "type": "object"
+  },
+  "update_memory": {
+    "additionalProperties": false,
+    "description": "Only the fields to change need to be passed. Fields that do not apply to the target memory_type are ignored and reported in the response's `ignored` map; unknown keys are rejected by this schema.",
+    "properties": {
+      "content": {
+        "description": "episodic only",
+        "type": "string"
+      },
+      "context": {
+        "description": "decision only",
+        "type": "string"
+      },
+      "files_touched": {
+        "description": "episodic only",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "fix": {
+        "description": "failure only",
+        "type": "string"
+      },
+      "id": {
+        "description": "Memory id to update",
+        "type": "string"
+      },
+      "importance": {
+        "description": "episodic/decision/procedural only — failure has no importance (severity is its ranking signal)",
+        "maximum": 1,
+        "minimum": 0,
+        "type": "number"
+      },
+      "incident": {
+        "description": "failure only",
+        "type": "string"
+      },
+      "memory_type": {
+        "enum": [
+          "episodic",
+          "decision",
+          "failure",
+          "procedural"
+        ],
+        "type": "string"
+      },
+      "prevention": {
+        "description": "failure only",
+        "type": "string"
+      },
+      "project_id": {
+        "description": "Project identifier (required)",
+        "type": "string"
+      },
+      "rationale": {
+        "description": "decision only",
+        "type": "string"
+      },
+      "related_commits": {
+        "description": "episodic only",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "related_files": {
+        "description": "decision only",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "related_tools": {
+        "description": "procedural only",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "root_cause": {
+        "description": "failure only",
+        "type": "string"
+      },
+      "session_id": {
+        "description": "episodic only",
+        "type": "string"
+      },
+      "severity": {
+        "description": "failure only",
+        "maximum": 5,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "steps": {
+        "description": "procedural only",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "summary": {
+        "description": "episodic only",
+        "type": "string"
+      },
+      "superseded_by": {
+        "description": "decision only — id of the decision that replaced this one; normally set via create_decision's `supersedes`, patch only to repair a broken chain",
+        "type": [
+          "string",
+          "null"
+        ]
+      },
+      "tags": {
+        "description": "all types",
+        "items": {
+          "type": "string"
+        },
+        "type": "array"
+      },
+      "title": {
+        "description": "decision only",
+        "type": "string"
+      },
+      "tradeoffs": {
+        "description": "decision only",
+        "type": "string"
+      },
+      "workflow_name": {
+        "description": "procedural only",
+        "type": "string"
+      }
+    },
+    "required": [
+      "project_id",
+      "memory_type",
+      "id"
+    ],
+    "type": "object"
+  }
+}
