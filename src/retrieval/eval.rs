@@ -276,11 +276,14 @@ pub fn golden_cases() -> Vec<GoldenCase> {
 
 /// Body of the long-doc corpus row (`e-longdoc-tls`, schema v11's chunking
 /// case): a realistic ops-runbook text comfortably past the model's 512-token
-/// positional cap (≈ 800 tokens), with steady-state filler sections and the
-/// ONE distinctive tail topic (TLS certificate rotation) the
-/// `longdoc-tail-recall` golden query targets. Every line ends in a sentence
-/// terminator or newline, so `chunk_text`'s sentence-boundary snapping can
-/// align chunk edges with the section structure.
+/// positional cap (≈ 1560 tokens through the real tokenizer — `chunk_text`
+/// yields 5 chunks per row: 4 steady-state windows + the tail's OWN chunk
+/// row; measured by the v0.20.2 reindex_attribution_probe, 2026-12-12), with
+/// steady-state filler sections and the ONE distinctive tail topic (TLS
+/// certificate rotation) the `longdoc-tail-recall` golden query targets.
+/// Every line ends in a sentence terminator or newline, so `chunk_text`'s
+/// sentence-boundary snapping can align chunk edges with the section
+/// structure.
 pub(crate) const LONGDOC_CONTENT: &str = "\
 Steady-state notes from the quarterly ingest-fleet assessment. Everything below reflects the fleet as it ran during the last quiet month.
 
@@ -824,9 +827,11 @@ pub fn seed_corpus(repo: &MemoryRepository, now: i64) -> Result<()> {
             // disjoint from every other golden query (no release/review/
             // backup/WAL/cache words; the proxy "restarts", it does not
             // "reload"), so the case measures tail recall without cross-case
-            // pollution. Body length ≈ 1500 tokens: `chunk_text` packs the
-            // steady-state paragraphs into 3 windows and the tail lands in its
-            // OWN chunk_idx row (blank-line paragraph edges, measured).
+            // pollution. Body length ≈ 1560 tokens through the real tokenizer:
+            // `chunk_text` packs the steady-state paragraphs into 4 windows
+            // (one oversized paragraph splits into two sentence-snapped
+            // windows) and the tail lands in its OWN chunk_idx row — 5 chunks
+            // per row, measured by reindex_attribution_probe 2026-12-12.
             id: "e-longdoc-tls".into(),
             project_id: EVAL_PROJECT.into(),
             session_id: "s-ops".into(),
