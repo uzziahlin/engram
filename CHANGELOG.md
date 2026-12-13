@@ -5,6 +5,11 @@ All notable changes to engram are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.20.3] - 2026-12-13
+
+### Changed
+- **dirs 5.0.1 → 6.0.0**（Cargo.toml caret 范围修正）：公共 API 零增删改（19 个 pub fn，home_dir() 签名与全平台实现逐位一致——crates.io 源码包 diff 取证）；lock 去重收益（engram 与 hf-hub 0.5.0 的 dirs 引用合一至 6.0.0，冗余条目移除：dirs 5.0.1、dirs-sys 0.4.1 及其独占传递闭包 redox_users 0.4.6 / windows-sys 0.48.0 / windows-targets 0.48.5 与 7 个 windows_* 0.48.5 平台占位条目，共 12 条，其余依赖零变更）；engram 侧 19 处 dirs::home_dir() 用法零代码适配
+
 ## [0.20.2] - 2026-12-12
 
 ### Changed
