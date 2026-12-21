@@ -45,6 +45,8 @@ src/
 ├── context/             # LLM context composition
 ├── consolidation/       # Memory consolidation (dedup + near-dup)
 ├── reflection/          # Failure → procedural suggestions
+├── collectors/          # External event collectors (docs/failures/git/workflow)
+├── path_guard.rs        # Path safety guard (HOME isolation enforcement)
 ├── mcp/                 # MCP server implementation
 └── cli/                 # Command-line interface
 ```
